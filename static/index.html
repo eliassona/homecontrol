@@ -1369,7 +1369,7 @@ function renderTesla(d) {
 
   // Stats
   const totalA = (d.current_a_a || 0) + (d.current_b_a || 0) + (d.current_c_a || 0);
-  setText('tesla-current',      totalA > 0 ? totalA.toFixed(1) + ' A' : '—');
+  setText('tesla-current',      (d.vehicle_connected || totalA > 0) ? totalA.toFixed(1) + ' A' : '—');
   setText('tesla-voltage',      d.grid_v != null ? d.grid_v.toFixed(1) + ' V' : '—');
   setText('tesla-session-time', d.session_str || '—');
   setText('tesla-temp',         d.handle_temp_c != null ? d.handle_temp_c.toFixed(1) + '°C' : '—');
@@ -1734,7 +1734,7 @@ function updateMinerEconomics(miner) {
 function renderMinerRule(weather, price, miner, verisure) {
   const tempOn       = RULE_CFG.temp_on        ?? 20;
   const tempOff      = RULE_CFG.temp_off       ?? 22;
-  const maxPrice     = RULE_CFG.max_price_ore  ?? 50;
+  const priceHys     = RULE_CFG.price_hys_ore  ?? 20;
   const indoorSensor = RULE_CFG.indoor_sensor  ?? null;
   const indoorOn     = RULE_CFG.indoor_temp_on     ?? 22;
   const indoorOff    = RULE_CFG.indoor_temp_off    ?? 24;
@@ -1750,9 +1750,13 @@ function renderMinerRule(weather, price, miner, verisure) {
 
   const temp     = weather.temperature_c;
   const priceNow = price.price_now_ore;
+  const priceAvg = price.today_avg_ore;
   const mining   = miner?.mining_active;
 
-  if (temp == null || priceNow == null) return;
+  if (temp == null || priceNow == null || priceAvg == null) return;
+
+  const threshOn  = priceAvg - priceHys;
+  const threshOff = priceAvg + priceHys;
 
   // Indoor temp from Verisure climate sensors
   let indoorTemp = null;
@@ -1766,8 +1770,8 @@ function renderMinerRule(weather, price, miner, verisure) {
   // Evaluate each condition independently (mirrors Python logic)
   const outsideGood = temp < tempOn;
   const outsideBad  = temp > tempOff;
-  const priceGood   = priceNow < maxPrice;
-  const priceBad    = priceNow >= maxPrice;
+  const priceGood   = priceNow < threshOn;
+  const priceBad    = priceNow > threshOff;
   const indoorGood  = indoorTemp == null ? true : indoorTemp < indoorOn;
   const indoorBad   = indoorTemp == null ? false : indoorTemp > indoorOff;
   const tooCold     = indoorTemp != null && indoorTemp < heatThresh;
@@ -1781,7 +1785,7 @@ function renderMinerRule(weather, price, miner, verisure) {
     state = 'run'; label = 'RESUME';
     const parts = [
       `outside ${temp}°C < ${tempOn}°C`,
-      `price ${priceNow.toFixed(0)} öre < ${maxPrice} öre`,
+      `price ${priceNow.toFixed(0)} öre < avg-${priceHys} (${threshOn.toFixed(0)} öre)`,
     ];
     if (indoorTemp != null) parts.push(`indoor ${indoorTemp}°C < ${indoorOn}°C`);
     reason = parts.join('  ·  ');
@@ -1792,7 +1796,7 @@ function renderMinerRule(weather, price, miner, verisure) {
     state = 'pause'; label = 'PAUSE';
     const reasons = [];
     if (outsideBad) reasons.push(`outside ${temp}°C > ${tempOff}°C`);
-    if (priceBad)   reasons.push(`price ${priceNow.toFixed(0)} öre ≥ ${maxPrice} öre`);
+    if (priceBad)   reasons.push(`price ${priceNow.toFixed(0)} öre > avg+${priceHys} (${threshOff.toFixed(0)} öre)`);
     if (indoorBad)  reasons.push(`indoor ${indoorTemp}°C > ${indoorOff}°C`);
     reason = reasons.join('  ·  ');
   } else {
@@ -1808,7 +1812,8 @@ function renderMinerRule(weather, price, miner, verisure) {
   const vals = [
     `outside ${temp}°C`,
     `price ${priceNow.toFixed(0)} öre`,
-    `limit ${maxPrice} öre`,
+    `avg ${priceAvg.toFixed(0)} öre`,
+    `band ${threshOn.toFixed(0)}–${threshOff.toFixed(0)} öre`,
   ];
   if (indoorTemp != null) vals.push(`indoor ${indoorTemp}°C`);
   setText('rule-values', vals.join('  ·  '));
@@ -1863,7 +1868,7 @@ function buildLogicDiagram() {
   const r = RULE_CFG;
   const tempOn     = r.temp_on        ?? 20;
   const tempOff    = r.temp_off       ?? 22;
-  const maxPrice   = r.max_price_ore  ?? 50;
+  const priceHys   = r.price_hys_ore  ?? 20;
   const indoorOn   = r.indoor_temp_on     ?? 22;
   const indoorOff  = r.indoor_temp_off    ?? 24;
   const heatOffset = r.indoor_heat_offset ?? 0.5;
@@ -1961,7 +1966,7 @@ function buildLogicDiagram() {
   // ── Price ──
   g = coloredBox(110, 274, 400, 56, C.amber);
   g.appendChild(txt(CX, 292, 'Electricity price', {weight:'600'}));
-  g.appendChild(label(CX, 312, `Run < ${maxPrice} öre  ·  Pause ≥ ${maxPrice} öre`));
+  g.appendChild(label(CX, 312, `Resume < avg−${priceHys} öre  ·  Pause > avg+${priceHys} öre`));
   svg.appendChild(g);
   svg.appendChild(arrow(CX, 330, CX, 364));
   svg.appendChild(mk('text',{x:CX+8,y:352,'font-size':'10',fill:'var(--muted-color,#6b7080)',

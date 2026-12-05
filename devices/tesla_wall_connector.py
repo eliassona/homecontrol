@@ -8,15 +8,10 @@ config.json keys:
   host          IP address of the Wall Connector
   poll_interval Seconds between polls (default: 10)
 
-EVSE state codes:
-  0 = Booting
-  1 = Ready (no vehicle)
-  2 = Connected (vehicle plugged in, not charging)
-  3 = Charging
-  4 = Error
-  5 = Scheduled (charge delayed)
-  6 = Busy
-  7 = Disconnecting
+Charging state is derived from contactor_closed + phase currents rather than
+the raw evse_state code, because the code table is not reliably documented
+(an idle, plugged-in charger was observed reporting evse_state 9).
+The raw evse_state is still returned so you can build a proper table later.
 """
 
 import asyncio
@@ -26,16 +21,9 @@ import urllib.error
 from devices.registry import BaseDevice
 
 
-EVSE_STATES = {
-    0: "Booting",
-    1: "Ready",
-    2: "Connected",
-    3: "Charging",
-    4: "Error",
-    5: "Scheduled",
-    6: "Busy",
-    7: "Disconnecting",
-}
+# Only codes seen/confirmed should go here. Add new ones as you observe them
+# (e.g. log evse_state during a real charge session).
+EVSE_STATES = {}
 
 
 def _fetch(host: str) -> dict:
@@ -61,23 +49,30 @@ class TeslaWallConnector(BaseDevice):
         raw  = await loop.run_in_executor(None, _fetch, self.host)
 
         def f(key):
-            try:
-                return raw[key]
-            except KeyError:
-                return None
+            return raw.get(key)
 
         evse_state = f("evse_state") or 0
-        charging   = evse_state == 3
 
-        # Power in watts: sum phase currents × grid voltage
-        # When charging, currentA/B/C will be non-zero
         i_a = f("currentA_a") or 0
         i_b = f("currentB_a") or 0
         i_c = f("currentC_a") or 0
         grid_v = f("grid_v") or 0
-        # Single-phase: only one phase active; three-phase: all three
         total_current = i_a + i_b + i_c
-        power_w = round(total_current * grid_v, 0) if charging else 0
+
+        contactor_closed  = bool(f("contactor_closed"))
+        vehicle_connected = bool(f("vehicle_connected"))
+
+        # Charging = contactor closed AND current actually flowing
+        charging = contactor_closed and total_current > 0.5
+        power_w  = round(total_current * grid_v) if charging else 0
+
+        # State label that doesn't depend on the evse_state code table
+        if charging:
+            state_str = "Charging"
+        elif vehicle_connected:
+            state_str = "Connected"
+        else:
+            state_str = "Ready"
 
         # Session duration
         session_s = f("session_s") or 0
@@ -88,9 +83,10 @@ class TeslaWallConnector(BaseDevice):
         return {
             # Status
             "evse_state":        evse_state,
-            "evse_state_str":    EVSE_STATES.get(evse_state, f"Unknown ({evse_state})"),
-            "vehicle_connected": f("vehicle_connected") or False,
-            "contactor_closed":  f("contactor_closed") or False,
+            "evse_state_str":    state_str,
+            "evse_state_known":  EVSE_STATES.get(evse_state),
+            "vehicle_connected": vehicle_connected,
+            "contactor_closed":  contactor_closed,
             "charging":          charging,
             "current_alerts":    f("current_alerts") or [],
 
