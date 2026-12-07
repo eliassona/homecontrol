@@ -268,6 +268,15 @@
             <div class="stat-val" id="tesla-cabin-temp">—</div>
           </div>
         </div>
+        <div id="charge-plan" style="display:none;margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+            <span class="stat-label" style="margin:0">Charging plan</span>
+            <span class="badge" id="plan-badge">—</span>
+          </div>
+          <div class="rule-reason" id="plan-reason"></div>
+          <div id="plan-slots" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px"></div>
+          <div class="rule-values" id="plan-detail" style="margin-top:8px"></div>
+        </div>
       </div>
     </div>
 
@@ -302,6 +311,32 @@
             <div class="stat-val" id="tesla-temp">—</div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Charging today (history recorded from the Wall Connector) -->
+    <div id="charge-history-section" style="display:none">
+      <div class="section-label">Charging today</div>
+      <div class="miner-panel">
+        <div class="miner-header">
+          <h2>Tesla charging since midnight</h2>
+          <span class="badge" id="ch-badge">—</span>
+        </div>
+        <div class="miner-stats">
+          <div class="stat"><div class="stat-label">Energy charged</div><div class="stat-val" id="ch-kwh">—</div></div>
+          <div class="stat"><div class="stat-label">Spot cost</div><div class="stat-val" id="ch-cost">—</div></div>
+          <div class="stat"><div class="stat-label">Avg price</div><div class="stat-val" id="ch-avg">—</div></div>
+          <div class="stat"><div class="stat-label">Time charging</div><div class="stat-val" id="ch-time">—</div></div>
+        </div>
+        <canvas id="ch-chart" style="width:100%;height:150px;margin-top:18px;display:block"></canvas>
+        <div id="ch-legend" style="display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:10px;color:var(--muted);font-family:var(--mono)">
+          <span><i style="display:inline-block;width:9px;height:9px;background:var(--accent2);border-radius:2px"></i> charging power</span>
+          <span><i style="display:inline-block;width:9px;height:9px;background:rgba(255,255,255,0.18);border-radius:2px"></i> spot price</span>
+          <span><i style="display:inline-block;width:9px;height:4px;background:rgba(91,143,255,0.55);border-radius:2px"></i> plugged in</span>
+          <span><i style="display:inline-block;width:9px;height:4px;background:var(--accent3);border-radius:2px"></i> planned</span>
+        </div>
+        <div id="ch-sessions" style="margin-top:14px"></div>
+        <div class="pool-bar" id="ch-note" style="margin-top:12px;padding-top:12px">—</div>
       </div>
     </div>
 
@@ -1298,6 +1333,213 @@ async function haPress(appId, role) {
   }
 }
 
+// ── Charging today (history) ─────────────────────────────────────────────────
+let _chHistory = null, _chLastLoad = 0;
+
+async function loadChargeHistory(force) {
+  if (!force && Date.now() - _chLastLoad < 60000) {      // history changes slowly: once a minute
+    if (_chHistory) drawChargeChart(_chHistory);          // but keep the chart's now-line/price fresh
+    return;
+  }
+  _chLastLoad = Date.now();
+  try {
+    const res = await fetch(`${API}/api/charging/history`);
+    if (!res.ok) { el('charge-history-section').style.display = 'none'; return; }
+    _chHistory = await res.json();
+    renderChargeHistory(_chHistory);
+  } catch (e) { /* optional card */ }
+}
+
+function fmtMin(m) {
+  const h = Math.floor(m / 60), mm = Math.round(m % 60);
+  return h ? `${h}h ${String(mm).padStart(2, '0')}m` : `${mm}m`;
+}
+
+function renderChargeHistory(d) {
+  const sec = el('charge-history-section');
+  sec.style.display = '';
+  const badge = el('ch-badge');
+  const map = {
+    charging: ['CHARGING NOW', 'rgba(47,214,160,0.15)', 'var(--accent2)'],
+    plugged:  ['PLUGGED IN',   'rgba(91,143,255,0.15)', 'var(--accent3)'],
+    idle:     ['NOT PLUGGED IN','rgba(255,255,255,0.06)', 'var(--muted)'],
+  };
+  const [label, bg, col] = map[d.state] || map.idle;
+  badge.textContent = label; badge.style.background = bg; badge.style.color = col;
+
+  const t = d.totals;
+  setText('ch-kwh',  t.kwh.toFixed(1) + ' kWh');
+  setText('ch-cost', t.cost_sek.toFixed(2) + ' SEK');
+  setText('ch-avg',  t.avg_ore != null ? Math.round(t.avg_ore) + ' öre/kWh' : '—');
+  setText('ch-time', t.charging_minutes ? fmtMin(t.charging_minutes) : '—');
+
+  const list = el('ch-sessions');
+  list.innerHTML = '';
+  if (!d.sessions.length) {
+    const none = document.createElement('div');
+    none.style.cssText = 'font-size:12px;color:var(--muted)';
+    none.textContent = 'No charging recorded today.';
+    list.appendChild(none);
+  }
+  d.sessions.forEach(s => {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;' +
+      'padding:8px 0;border-bottom:1px solid var(--border);font-size:12px';
+    const left = document.createElement('span');
+    left.style.fontFamily = 'var(--mono)';
+    left.textContent = `${s.start} \u2192 ${s.ongoing ? 'now' : s.end}  \u00b7  ${fmtMin(s.minutes)}`;
+    const right = document.createElement('span');
+    right.style.cssText = 'font-family:var(--mono);color:var(--muted)';
+    const bits = [`${s.kwh.toFixed(1)} kWh`, `${s.cost_sek.toFixed(2)} SEK`];
+    if (s.avg_ore != null) bits.push(`${Math.round(s.avg_ore)} öre`);
+    if (s.battery_start != null && s.battery_end != null && Math.round(s.battery_start) !== Math.round(s.battery_end))
+      bits.push(`${Math.round(s.battery_start)}% \u2192 ${Math.round(s.battery_end)}%`);
+    right.textContent = bits.join('  \u00b7  ');
+    row.appendChild(left); row.appendChild(right);
+    list.appendChild(row);
+  });
+
+  let note = 'Spot price only (no grid fees, tax or VAT). Energy measured by the Wall Connector.';
+  if (d.recording_started_today && d.recording_started)
+    note = `History recording began ${d.recording_started} \u2014 charging before that is not included. ` + note;
+  setText('ch-note', note);
+
+  drawChargeChart(d);
+}
+
+function drawChargeChart(d) {
+  const canvas = el('ch-chart');
+  if (!canvas || !d) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.offsetWidth, H = canvas.offsetHeight || 150;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+
+  const LABEL_H = 14, STRIP_H = 6, GAP = 4;
+  const BAR_H = H - LABEL_H - STRIP_H - GAP;
+  const slotW = W / 96;
+  const xOf = min => (min / 1440) * W;
+
+  // spot price in the background (today only: the dashboard has today's schedule)
+  const sched = window._lastDevices?.electricity_price?.schedule_hourly;
+  if (d.is_today && sched?.length) {
+    const maxP = Math.max(...sched.map(s => s.ore), 1);
+    const sw = W / sched.length;
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    sched.forEach((s, i) => {
+      const h = Math.max(0, (s.ore / maxP)) * BAR_H * 0.6;
+      ctx.fillRect(i * sw + 0.5, BAR_H - h, Math.max(sw - 1, 1), h);
+    });
+  }
+
+  // charging power per 15-minute slot (average kW)
+  const kw = d.buckets_kwh.map(k => k * 4);
+  const maxKw = Math.max(...kw, 1);
+  ctx.fillStyle = '#2fd6a0';
+  kw.forEach((v, i) => {
+    if (v <= 0.01) return;
+    const h = (v / maxKw) * BAR_H;
+    ctx.fillRect(i * slotW + 0.5, BAR_H - h, Math.max(slotW - 1, 1), h);
+  });
+  if (kw.some(v => v > 0.01)) {
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'left';
+    ctx.fillText(maxKw.toFixed(1) + ' kW', 3, 10);
+  }
+
+  // planned slots still ahead (blue markers along the top)
+  if (d.is_today && typeof _chargePlanSlots !== 'undefined' && _chargePlanSlots.size) {
+    const today = new Date().toLocaleDateString('sv-SE');
+    ctx.fillStyle = '#5b8fff';
+    for (let i = 0; i < 96; i++) {
+      const hh = String(Math.floor(i / 4)).padStart(2, '0'), mm = String((i % 4) * 15).padStart(2, '0');
+      if (_chargePlanSlots.has(`${today} ${hh}:${mm}`)) ctx.fillRect(i * slotW + 0.5, 0, Math.max(slotW - 1, 1), 4);
+    }
+  }
+
+  // plugged-in strip
+  const sy = BAR_H + GAP;
+  ctx.fillStyle = 'rgba(255,255,255,0.06)';
+  ctx.fillRect(0, sy, W, STRIP_H);
+  ctx.fillStyle = 'rgba(91,143,255,0.55)';
+  (d.plugged || []).forEach(([a, b]) => ctx.fillRect(xOf(a), sy, Math.max(xOf(b) - xOf(a), 2), STRIP_H));
+  ctx.fillStyle = '#2fd6a0';
+  (d.charging || []).forEach(([a, b]) => ctx.fillRect(xOf(a), sy, Math.max(xOf(b) - xOf(a), 2), STRIP_H));
+
+  // hour labels
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'center';
+  for (let hr = 0; hr < 24; hr += 2) ctx.fillText(String(hr).padStart(2, '0'), xOf(hr * 60) + slotW * 2, H - 2);
+
+  // "now" marker
+  if (d.is_today) {
+    const x = xOf(d.now_min);
+    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+    ctx.fillRect(x - 1, 0, 2, BAR_H + GAP + STRIP_H);
+  }
+}
+
+// ── Charging plan (Tesla smart charge rule) ──────────────────────────────────
+let _chargePlanSlots = new Set();   // "YYYY-MM-DD HH:MM" (browser-local) of planned 15-min slots
+
+function renderChargePlan(all) {
+  const box = el('charge-plan');
+  if (!box) return;
+  const st = all && all.tesla_smart_charge_rule;
+  if (!st || !st.reason) { box.style.display = 'none'; _chargePlanSlots = new Set(); return; }
+  box.style.display = '';
+
+  const hasPlan = Array.isArray(st.plan) && st.plan.length > 0;
+  let label, bg, col;
+  if (st.decision === true)        { label = 'CHARGING NOW';  bg = 'rgba(47,214,160,0.15)'; col = 'var(--accent2)'; }
+  else if (st.decision === false && hasPlan) { label = 'WAITING FOR CHEAP SLOTS'; bg = 'rgba(240,165,0,0.15)'; col = 'var(--accent)'; }
+  else if (st.decision === false)  { label = 'NOT CHARGING';  bg = 'rgba(255,255,255,0.06)'; col = 'var(--muted)'; }
+  else                             { label = 'IDLE';          bg = 'rgba(255,255,255,0.06)'; col = 'var(--muted)'; }
+  const badge = el('plan-badge');
+  badge.textContent = label;
+  badge.style.background = bg;
+  badge.style.color = col;
+
+  setText('plan-reason', st.reason);
+
+  const slotsEl = el('plan-slots');
+  slotsEl.innerHTML = '';
+  (st.plan || []).forEach(txt => {
+    const chip = document.createElement('span');
+    chip.textContent = txt;
+    chip.style.cssText = 'font-family:var(--mono);font-size:11px;padding:4px 10px;border-radius:20px;' +
+                         'background:rgba(91,143,255,0.15);color:var(--accent3)';
+    slotsEl.appendChild(chip);
+  });
+
+  const parts = [];
+  if (st.battery != null && st.target != null) parts.push(`${Math.round(st.battery)}% \u2192 ${Math.round(st.target)}%`);
+  if (st.needed_kwh != null) parts.push(`${st.needed_kwh} kWh needed`);
+  if (st.deadline) {
+    const dl = new Date(st.deadline);
+    parts.push('ready by ' + dl.toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}));
+  }
+  if (st.data_reaches_deadline === false) parts.push('prices not yet published until deadline');
+  if (st.ts) parts.push('updated ' + new Date(st.ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}));
+  setText('plan-detail', parts.join('  \u00b7  '));
+
+  // Planned slots for the price chart overlay
+  _chargePlanSlots = new Set((st.plan_slots || []).map(iso => {
+    const d = new Date(iso);
+    return d.toLocaleDateString('sv-SE') + ' ' + d.toLocaleTimeString('sv-SE', {hour: '2-digit', minute: '2-digit'});
+  }));
+  if (_priceSchedule.length) drawPriceChart(_priceSchedule, _priceAvg, _priceCurrentTime);
+}
+
+async function loadChargePlan() {
+  try {
+    const res = await fetch(`${API}/api/automation/status`);
+    renderChargePlan(await res.json());
+  } catch (e) { /* plan card is optional */ }
+}
+
 function renderTeslaCar(d) {
   const section = el('tesla-car-section');
   if (!d || !d.online) { section.style.display = 'none'; return; }
@@ -1513,6 +1755,17 @@ function drawPriceChart(schedule, avgOre, currentTime, hoverIdx = -1) {
 
     ctx.fillRect(x + 0.5, y, Math.max(barW - 1, 1), h);
   });
+
+  // Planned Tesla charging slots: blue marker along the top of each planned bar slot
+  if (_chargePlanSlots.size) {
+    const today = new Date().toLocaleDateString('sv-SE');
+    ctx.fillStyle = '#5b8fff';
+    schedule.forEach((slot, i) => {
+      if (_chargePlanSlots.has(today + ' ' + slot.time)) {
+        ctx.fillRect(i * barW + 0.5, 0, Math.max(barW - 1, 1), 4);
+      }
+    });
+  }
 
   // Avg dashed line
   if (avgOre != null) {
@@ -1837,6 +2090,8 @@ async function poll() {
     renderRoomSensors(devices);
     if (devices.home_assistant) renderAppliances(devices.home_assistant);
     renderTeslaCar(devices.tesla_car);
+    loadChargePlan();
+    loadChargeHistory();
     renderTesla(devices.tesla_charger);
     if (devices.smart_meter)       renderPower(devices.smart_meter);
     if (devices.verisure)          renderVerisure(devices.verisure);

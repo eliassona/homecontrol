@@ -7,3 +7,5 @@ HA-states.json
 state.json
 **/__pycache__/
 elcentral_information.json
+charge_history.db
+ha_tesla_entities.txt

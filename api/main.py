@@ -22,15 +22,17 @@ from devices.smart_meter import SmartMeterGateway
 from devices.shelly_ht import ShellyHT
 from devices.tesla_wall_connector import TeslaWallConnector
 from devices.tesla_car import TeslaCar
-from devices.bitcoin_market import BitcoinMarket
-from devices.shelly_bulb import ShellyBulb
-from devices.shelly_ht import ShellyHT
-from devices.tesla_wall_connector import TeslaWallConnector
-from devices.tesla_car import TeslaCar
+from devices.tesla_ha import TeslaCarHA
 from devices.bitcoin_market import BitcoinMarket
 from devices.shelly_bulb import ShellyBulb
 from devices.home_assistant import HomeAssistant
-from api.automator import Automator
+from api.automator import Automator, RULE_CLASSES
+from api.tesla_rules import TeslaSmartChargeRule
+from api.notifier import ChargeNotifier, EmailSender
+from api.recorder import ChargeRecorder
+
+# Register the smart charging rule with the automator
+RULE_CLASSES["tesla_smart_charge_rule"] = TeslaSmartChargeRule
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,27 +53,18 @@ cfg = load_config()
 # ── Device factory ────────────────────────────────────────────────────────────
 
 DEVICE_CLASSES = {
-    "s9_miner":          S9Miner,
-    "electricity_price": ElectricityPrice,
-    "outside_weather":   OutsideWeather,
-    "verisure":          VerisureSystem,
-    "smart_meter_gateway": SmartMeterGateway,
-    "shelly_ht":           ShellyHT,
+    "s9_miner":             S9Miner,
+    "electricity_price":    ElectricityPrice,
+    "outside_weather":      OutsideWeather,
+    "verisure":             VerisureSystem,
+    "smart_meter_gateway":  SmartMeterGateway,
+    "shelly_ht":            ShellyHT,
     "tesla_wall_connector": TeslaWallConnector,
-    "tesla_car":            TeslaCar,
-    "bitcoin_market":       BitcoinMarket,
-    "shelly_bulb":          ShellyBulb,
-    "shelly_ht":           ShellyHT,
-    "tesla_wall_connector": TeslaWallConnector,
-    "tesla_car":            TeslaCar,
+    "tesla_car":            TeslaCar,       # direct Tesla Fleet API (legacy)
+    "tesla_car_ha":         TeslaCarHA,     # via Home Assistant (recommended)
     "bitcoin_market":       BitcoinMarket,
     "shelly_bulb":          ShellyBulb,
     "home_assistant":       HomeAssistant,
-    # "room_sensor":   RoomSensor,
-    # "power_meter":   PowerMeter,
-    # "tesla_charger": TeslaCharger,
-    # "wifi_radiator": WifiRadiator,
-    # "heat_pump":     HeatPump,
 }
 
 def build_device(device_cfg: dict):
@@ -96,10 +89,12 @@ app.add_middleware(
 
 registry  = DeviceRegistry()
 automator = None
+notifier  = None
+recorder  = None
 
 @app.on_event("startup")
 async def startup():
-    global automator
+    global automator, notifier, recorder
 
     for device_id, device_cfg in cfg.get("devices", {}).items():
         device = build_device(device_cfg)
@@ -112,6 +107,14 @@ async def startup():
     automator = Automator(registry, rules_cfg)
     await automator.start()
 
+    # Email notifications when Tesla charging starts/stops
+    notifier = ChargeNotifier(registry, lambda: automator, cfg.get("notifications", {}))
+    await notifier.start()
+
+    # Charging history (SQLite) for the dashboard
+    recorder = ChargeRecorder(registry, cfg.get("history", {}))
+    await recorder.start()
+
     print(f"HomeControl running — {len(registry.list_devices())} device(s), "
           f"{len(rules_cfg)} rule(s)")
 
@@ -122,6 +125,10 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
+    if notifier:
+        await notifier.stop()
+    if recorder:
+        await recorder.stop()
     if automator:
         await automator.stop()
     await registry.stop_all()
@@ -181,6 +188,36 @@ _manual_mode: bool = bool(_state.get("manual_mode", False))
 async def get_automation():
     """Return automation rule config (for dashboard display)."""
     return cfg.get("automation", {})
+
+@app.get("/api/automation/status")
+async def get_automation_status():
+    """Live decision + plan of every rule that exposes status() (e.g. Tesla smart charging)."""
+    if not automator:
+        return {}
+    return {
+        r.name: r.status()
+        for r in automator._rules
+        if hasattr(r, "status")
+    }
+
+@app.get("/api/charging/history")
+async def charging_history(date: str = None):
+    """Charging sessions, energy, cost and timeline for a day (default: today, since midnight)."""
+    if not recorder or not recorder.enabled:
+        raise HTTPException(status_code=404, detail="Charging history is disabled")
+    try:
+        return await recorder.query(date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+@app.post("/api/notifications/test")
+async def test_email():
+    """Send a test email using the configured SMTP settings."""
+    sender = EmailSender(cfg.get("notifications", {}).get("email", {}))
+    if not sender.ready:
+        raise HTTPException(status_code=400, detail="Email is not configured/enabled in config.json -> notifications.email")
+    ok = await sender.send("HomeControl test email", "If you can read this, email notifications work.\n")
+    return {"ok": ok}
 
 @app.get("/api/automation/mode")
 async def get_mode():
