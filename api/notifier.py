@@ -22,7 +22,7 @@ config.json:
       "from": "HomeControl <you@gmail.com>",
       "to": ["you@gmail.com"]
     },
-    "charging": {
+    "charging": {                          // optional: on by default once "email" is set up
       "enabled": true,
       "wall_connector_device": "tesla_charger",
       "car_device": "tesla_car",
@@ -126,7 +126,7 @@ class ChargeNotifier:
         self.registry      = registry
         self.get_automator = get_automator
         self.email         = EmailSender(notif_cfg.get("email", {}))
-        self.enabled       = bool(c.get("enabled", False))
+        self.enabled       = bool(c.get("enabled", True))   # on by default; only the email block is required
         self.wc_id         = c.get("wall_connector_device", "tesla_charger")
         self.car_id        = c.get("car_device", "tesla_car")
         self.price_id      = c.get("price_device", "electricity_price")
@@ -136,6 +136,9 @@ class ChargeNotifier:
         self.notify_start  = bool(c.get("notify_start", True))
         self.notify_stop   = bool(c.get("notify_stop", True))
         self.tz_name       = c.get("timezone", "Europe/Stockholm")
+        self.alert_after_s = float(c.get("start_failure_alert_minutes", 10)) * 60   # 0 = off
+        self._want_since: Optional[float] = None
+        self._alerted = False
 
         self._task: Optional[asyncio.Task] = None
         self._state: Optional[bool] = None      # confirmed charging state
@@ -152,10 +155,10 @@ class ChargeNotifier:
 
     async def start(self):
         if not self.enabled:
-            log.info("Charging notifications disabled")
+            log.info("Charging notifications disabled (notifications.charging.enabled = false)")
             return
         if not self.email.ready:
-            log.warning("Charging notifications enabled but email is not configured")
+            log.warning("Charging notifications: email is not configured/enabled — no emails will be sent")
         self._task = asyncio.create_task(self._loop())
         log.info("Charging notifications active (poll %.0fs, debounce %.0fs)", self.poll_s, self.debounce_s)
 
@@ -227,6 +230,8 @@ class ChargeNotifier:
             self._s_wc_wh = float(wc["session_energy_wh"])
         self._last_tick = now
 
+        await self._check_start_failure(wc, charging, now)
+
         # first observation: adopt state silently (no false "started" email after a restart)
         if self._state is None:
             self._state = charging
@@ -255,6 +260,35 @@ class ChargeNotifier:
             if self.notify_stop:
                 await self._send_stop(since)
 
+    async def _check_start_failure(self, wc: dict, charging: bool, now: float):
+        """Alert once if the rule wants to charge, the car is plugged in, but it is not charging."""
+        if self.alert_after_s <= 0:
+            return
+        rule = self._rule_status()
+        if rule.get("decision") is True and wc.get("vehicle_connected") and not charging:
+            if self._want_since is None:
+                self._want_since = now
+            elif not self._alerted and now - self._want_since >= self.alert_after_s:
+                self._alerted = True
+                lines = [
+                    f"Time:            {self._now_str()}",
+                    f"Rule decision:   {rule.get('reason', '')}",
+                    f"Start command:   {rule.get('last_start_command_ts') or 'not sent yet'}",
+                    f"Attempts so far: {rule.get('start_attempts_without_charging', 0)}",
+                ]
+                if rule.get("last_command_error"):
+                    lines.append(f"Last error:      {rule['last_command_error']}")
+                lines += ["",
+                    "The Wall Connector is plugged in but the car is not charging. Things to check:",
+                    "  - Scheduled charging / Scheduled departure enabled in the car (a solid BLUE light",
+                    "    bar on the Wall Connector means the car is not requesting charge)",
+                    "  - The Tesla integration in Home Assistant (is the charge switch available?)",
+                    "  - The charge cable is fully seated"]
+                await self.email.send("Tesla did not start charging as planned", "\n".join(lines) + "\n")
+        else:
+            self._want_since = None
+            self._alerted = False
+
     def _begin_session(self, now: float, from_restart: bool = False):
         self._s_start_ts = now
         self._s_kwh = 0.0
@@ -281,6 +315,10 @@ class ChargeNotifier:
 
         if rule.get("decision") is True:
             lines.append(f"Why:         smart charge rule — {rule.get('reason', '')}")
+        elif rule.get("decision") is False:
+            lines.append("Why:         started by the car itself (normal right after plugging in), "
+                         "not by the smart charge rule")
+            lines.append(f"Rule says:   {rule.get('reason', '')} — it will pause this at its next check (within 5 min)")
         else:
             lines.append("Why:         NOT started by the smart charge rule "
                          "(manual start, the car's own schedule, or the rule is off/in manual mode)")

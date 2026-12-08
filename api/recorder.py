@@ -147,6 +147,54 @@ class ChargeRecorder:
         with self._conn() as con:
             con.executemany("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?)", rows)
 
+    # ── learning ─────────────────────────────────────────────────────────────
+
+    def learned_kwh_per_pct(self, days: int = 14, min_pct: float = 4.0):
+        """
+        Wall energy (kWh) needed per 1 % of battery, learned from recent sessions:
+        total wall kWh / total battery-% gained. Includes charging losses and battery
+        heating, so it adapts to cold weather. Only sessions that gained >= min_pct
+        and drew >= 2 kWh count. Returns (kwh_per_pct, n_sessions) or None.
+        """
+        max_gap = self.interval * 3
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT ts, power_w, charging, battery FROM samples WHERE ts >= ? ORDER BY ts",
+                (time.time() - days * 86400,)).fetchall()
+        tot_kwh = tot_pct = 0.0
+        n = 0
+        cur = None            # [kwh, first_bat, last_bat]
+
+        def close():
+            nonlocal tot_kwh, tot_pct, n, cur
+            if cur and cur[1] is not None and cur[2] is not None:
+                dpct = cur[2] - cur[1]
+                if dpct >= min_pct and cur[0] >= 2.0:
+                    tot_kwh += cur[0]; tot_pct += dpct; n += 1
+            cur = None
+
+        prev_ts = None
+        for i, (ts, pw, ch, bat) in enumerate(rows):
+            if cur is not None and prev_ts is not None and ts - prev_ts > max_gap:
+                close()
+            if ch:
+                if cur is None:
+                    cur = [0.0, None, None]
+                nxt = rows[i + 1][0] if i + 1 < len(rows) else ts + self.interval
+                cur[0] += (pw or 0) / 1000.0 * max(0.0, min(nxt - ts, max_gap)) / 3600.0
+                if bat is not None:
+                    if cur[1] is None:
+                        cur[1] = bat
+                    cur[2] = bat
+            else:
+                close()
+            prev_ts = ts
+        close()
+        if tot_pct < min_pct or n == 0:
+            return None
+        kpp = tot_kwh / tot_pct
+        return (min(max(kpp, 0.5), 2.0), n)
+
     # ── query ────────────────────────────────────────────────────────────────
 
     async def query(self, date_str: Optional[str] = None) -> dict:

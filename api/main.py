@@ -28,6 +28,7 @@ from devices.shelly_bulb import ShellyBulb
 from devices.home_assistant import HomeAssistant
 from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
+import api.tesla_rules as tesla_rules_module
 from api.notifier import ChargeNotifier, EmailSender
 from api.recorder import ChargeRecorder
 
@@ -114,6 +115,8 @@ async def startup():
     # Charging history (SQLite) for the dashboard
     recorder = ChargeRecorder(registry, cfg.get("history", {}))
     await recorder.start()
+    if recorder.enabled:
+        tesla_rules_module.KWH_PER_PCT_PROVIDER = recorder.learned_kwh_per_pct
 
     print(f"HomeControl running — {len(registry.list_devices())} device(s), "
           f"{len(rules_cfg)} rule(s)")

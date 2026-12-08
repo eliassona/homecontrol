@@ -32,14 +32,16 @@ Config (config.json -> automation.rules[]):
   plan_mode                  "contiguous" | "cheapest"
   battery_kwh                75
   charge_power_kw            11     (used until the Wall Connector reports real power)
-  charging_efficiency        0.90
+  charging_efficiency        0.90   fallback only: used until enough sessions have been recorded
+  learn_energy_per_pct       true   learn real wall-kWh per battery-% from recent sessions (cold weather!)
   min_battery_pct            20
   target_pct                 null
   always_charge_below_ore    null
   max_price_ore              null
   stickiness_ore             3      keep an already running block if within this of best
   min_switch_minutes         15
-  start_cooldown_minutes     5      base back-off between start commands (doubles, max x8)
+  start_cooldown_minutes     5      back-off between start retries (doubles each failure)
+  max_start_backoff_minutes  15     upper limit for that back-off, whatever the base is
   limit_tolerance_pct        1      treat battery within this of the target as "done"
                                     (the car stops a percent or so short of its limit)
   fallback_price_hys_ore     20
@@ -61,6 +63,9 @@ except ImportError:  # pragma: no cover
 from api.automator import BaseRule
 
 log = logging.getLogger("tesla_smart_charge")
+
+# Set by main.py to ChargeRecorder.learned_kwh_per_pct (returns (kwh_per_pct, n_sessions) or None)
+KWH_PER_PCT_PROVIDER = None
 
 
 class TeslaSmartChargeRule(BaseRule):
@@ -85,8 +90,12 @@ class TeslaSmartChargeRule(BaseRule):
         self.stickiness   = float(cfg.get("stickiness_ore", 3))
         self.min_switch_s = int(float(cfg.get("min_switch_minutes", 15)) * 60)
         self.start_cooldown_s = int(float(cfg.get("start_cooldown_minutes", 5)) * 60)
+        self.max_backoff_s    = int(float(cfg.get("max_start_backoff_minutes", 15)) * 60)
         self.fallback_hys = float(cfg.get("fallback_price_hys_ore", 20))
         self.limit_tol    = float(cfg.get("limit_tolerance_pct", 1))
+        self.learn        = bool(cfg.get("learn_energy_per_pct", True))
+        self._kpp = None
+        self._kpp_ts = 0.0
         self.tz_name      = cfg.get("timezone", "Europe/Stockholm")
         self.interval_seconds = int(cfg.get("interval_seconds", 300))
         self._last_switch_ts = 0.0
@@ -110,6 +119,22 @@ class TeslaSmartChargeRule(BaseRule):
 
     def status(self) -> dict:
         return self._status
+
+    def _kwh_per_pct(self):
+        """Wall kWh needed per 1 % battery: learned from recent sessions, else configured."""
+        fallback = self.battery_kwh / 100.0 / self.efficiency
+        if not self.learn or KWH_PER_PCT_PROVIDER is None:
+            return fallback, "configured"
+        if time.time() - self._kpp_ts > 600:               # refresh every 10 min
+            try:
+                self._kpp = KWH_PER_PCT_PROVIDER()
+            except Exception as e:
+                log.warning(f"[{self.name}] could not learn energy per %: {e}")
+                self._kpp = None
+            self._kpp_ts = time.time()
+        if self._kpp:
+            return self._kpp[0], f"learned from {self._kpp[1]} recent session(s)"
+        return fallback, "configured (no usable sessions recorded yet)"
 
     @staticmethod
     def _ranges(slots: list, tz) -> list:
@@ -253,7 +278,8 @@ class TeslaSmartChargeRule(BaseRule):
             return None, "(fallback) price near average — holding", base
 
         power = st["power_kw"] if (charging and st["power_kw"] > 1) else self.power_kw
-        energy_kwh = (target - battery) / 100.0 * self.battery_kwh / self.efficiency
+        kpp, kpp_src = self._kwh_per_pct()
+        energy_kwh = (target - battery) * kpp
         needed = max(1, math.ceil(energy_kwh / (power * 0.25)))
         complete = max(s["end"] for s in window) >= deadline - timedelta(minutes=1)
 
@@ -262,6 +288,8 @@ class TeslaSmartChargeRule(BaseRule):
             **base,
             "plan_mode": self.plan_mode,
             "needed_kwh": round(energy_kwh, 1),
+            "kwh_per_pct": round(kpp, 3),
+            "kwh_per_pct_source": kpp_src,
             "needed_slots": needed,
             "slots_in_window": len(window),
             "deadline": deadline.isoformat(timespec="minutes"),
@@ -321,7 +349,8 @@ class TeslaSmartChargeRule(BaseRule):
             return
 
         if should_run:
-            cooldown = self.start_cooldown_s * (2 ** min(self._start_fails, 3))
+            cooldown = min(self.start_cooldown_s * (2 ** max(min(self._start_fails, 4) - 1, 0)),
+                           self.max_backoff_s)
             since = time.time() - self._last_start_ts
             if self._last_start_ts and since < cooldown:
                 log.info(f"[{self.name}] Start back-off: {int(cooldown - since)}s left "
@@ -348,6 +377,7 @@ class TeslaSmartChargeRule(BaseRule):
                 return
             self._last_error = f"{cmd} failed: {e}"
             if should_run:
-                self._last_start_ts = time.time()   # count the attempt so back-off applies
-                self._start_fails += 1
+                self._last_start_ts = time.time()
+                if "timed out" not in str(e).lower():   # a timeout usually means the car is still waking
+                    self._start_fails += 1
             log.error(f"[{self.name}] Failed to send '{cmd}': {e}")

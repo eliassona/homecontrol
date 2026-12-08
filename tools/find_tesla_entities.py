@@ -29,6 +29,7 @@ ROLES = {
     "time_to_full":   "sensor.{p}_time_to_full_charge",
     "battery_range":  "sensor.{p}_battery_range",
     "status":         "binary_sensor.{p}_status",
+    "wake":           "button.{p}_wake",
     "inside_temp":    "sensor.{p}_inside_temperature",
     "outside_temp":   "sensor.{p}_outside_temperature",
 }
