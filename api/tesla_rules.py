@@ -17,6 +17,11 @@ to the car through Home Assistant. To keep wake-ups to a minimum:
 
 Planning: needed kWh -> needed 15-min slots -> cheapest block before ready_by.
 
+Cost-aware (plan_mode "contiguous"): the planner compares the TOTAL cost of every possible block (spot + markup +
+grid fee + energy tax, + VAT) and accounts for the cold battery: charging a battery that is still warm from driving
+(or that is already charging) needs less wall energy than charging one that has cooled overnight in cold weather.
+So waiting for a cheaper hour only wins if it saves at least min_saving_sek after that extra energy.
+
 Safety nets:
   battery < min_battery_pct           -> charge regardless of price
   not enough slots before deadline    -> charge now
@@ -38,7 +43,13 @@ Config (config.json -> automation.rules[]):
   target_pct                 null
   always_charge_below_ore    null
   max_price_ore              null
-  stickiness_ore             3      keep an already running block if within this of best
+  stickiness_ore             3      ("cheapest" mode only) keep a running slot if within this of the plan
+  min_saving_sek             1.0    only wait for a later block if it saves at least this much (else charge now)
+  cold_charge_penalty_pct    30     extra wall energy when charging a fully cooled battery in cold weather
+  battery_cooldown_hours     3      hours after driving/charging until the battery counts as fully cooled
+  cold_full_below_c          0      at or below this outside temperature the full penalty applies
+  cold_none_above_c          15     at or above this there is no penalty
+  weather_device             "outside_weather"
   min_switch_minutes         15
   start_cooldown_minutes     5      back-off between start retries (doubles each failure)
   max_start_backoff_minutes  15     upper limit for that back-off, whatever the base is
@@ -49,6 +60,7 @@ Config (config.json -> automation.rules[]):
   interval_seconds           300
 """
 
+import asyncio
 import logging
 import math
 import time
@@ -61,8 +73,16 @@ except ImportError:  # pragma: no cover
     ZoneInfo = None
 
 from api.automator import BaseRule
+from api.charge_state import effective_charging
+from api.pricing import Pricing
 
 log = logging.getLogger("tesla_smart_charge")
+
+STALE_REFRESH_S = 180   # while power flows, ask Home Assistant to refresh car data older than this
+STALE_HOLD_S = 600      # still older than this after refreshing: don't act on battery/limit at all
+
+# Set by main.py to Pricing(config 'pricing'): the planner compares TOTAL cost per kWh, not just spot
+PRICING = None
 
 # Set by main.py to ChargeRecorder.learned_kwh_per_pct (returns (kwh_per_pct, n_sessions) or None)
 KWH_PER_PCT_PROVIDER = None
@@ -93,6 +113,15 @@ class TeslaSmartChargeRule(BaseRule):
         self.max_backoff_s    = int(float(cfg.get("max_start_backoff_minutes", 15)) * 60)
         self.fallback_hys = float(cfg.get("fallback_price_hys_ore", 20))
         self.limit_tol    = float(cfg.get("limit_tolerance_pct", 1))
+        self.min_saving_sek = float(cfg.get("min_saving_sek", 1.0))
+        self.cold_pen     = float(cfg.get("cold_charge_penalty_pct", 30)) / 100.0
+        self.cooldown_h   = max(float(cfg.get("battery_cooldown_hours", 3)), 0.1)
+        self.cold_full_c  = float(cfg.get("cold_full_below_c", 0))
+        self.cold_none_c  = float(cfg.get("cold_none_above_c", 15))
+        self.weather_id   = cfg.get("weather_device", "outside_weather")
+        self._arrival_ts: Optional[float] = None       # when the car was plugged in
+        self._last_charging_ts: Optional[float] = None
+        self._was_plugged = False
         self.learn        = bool(cfg.get("learn_energy_per_pct", True))
         self._kpp = None
         self._kpp_ts = 0.0
@@ -102,6 +131,7 @@ class TeslaSmartChargeRule(BaseRule):
         self._last_start_ts  = 0.0
         self._start_fails    = 0
         self._last_error: Optional[str] = None
+        self._last_refresh_ts = 0.0
         # set when the car answers a start with 'complete' (it thinks it is at its charge limit)
         self._complete_battery: Optional[float] = None
         self._complete_limit: Optional[float] = None
@@ -162,11 +192,15 @@ class TeslaSmartChargeRule(BaseRule):
 
         if wc and ws.get("online") and "vehicle_connected" in ws:
             amps = sum((ws.get(k) or 0) for k in ("current_a_a", "current_b_a", "current_c_a"))
-            charging = bool(ws.get("charging")) or (bool(ws.get("contactor_closed")) and amps >= 1.0)
+            wc_charging = bool(ws.get("charging")) or (bool(ws.get("contactor_closed")) and amps >= 1.0)
+            power_flowing = wc_charging
+            charging, heating = effective_charging(wc_charging, cs)   # preheat is not charging
             return {
                 "source": "wall_connector",
                 "plugged_in": bool(ws.get("vehicle_connected")),
                 "charging": charging,
+                "heating_only": heating,
+                "power_flowing": power_flowing,
                 "power_kw": ((ws.get("power_w") or 0) / 1000.0) if charging else 0.0,
                 "car": cs, "car_online": bool(cs.get("online")),
             }
@@ -179,6 +213,70 @@ class TeslaSmartChargeRule(BaseRule):
         }
 
     # ── planning ─────────────────────────────────────────────────────────────
+
+    def _track(self, st: dict):
+        """Remember when the car arrived / last charged: the battery is warm right after both."""
+        now = time.time()
+        if st["plugged_in"] and not self._was_plugged:
+            self._arrival_ts = now
+        if not st["plugged_in"]:
+            self._arrival_ts = None
+        if st["charging"]:
+            self._last_charging_ts = now
+        self._was_plugged = st["plugged_in"]
+
+    def _outside_temp(self, cs: dict):
+        w = self.registry.get(self.weather_id)
+        t = w.cached_snapshot().get("temperature_c") if w else None
+        return t if t is not None else cs.get("outside_temp_c")
+
+    def _cold_factor(self, temp) -> float:
+        if temp is None:
+            return 0.0
+        span = self.cold_none_c - self.cold_full_c
+        return min(max((self.cold_none_c - temp) / span, 0.0), 1.0) if span > 0 else 0.0
+
+    def _plan_cost_aware(self, window: list, energy_ref: float, slot_kwh: float, now_ts: float,
+                         charging: bool, ref_ts, pen_full: float):
+        """
+        Best contiguous block by TOTAL cost. `energy_ref` is the wall energy for a fully cooled battery;
+        a block that starts soon after driving/charging needs less. Returns a dict or None.
+        """
+        pr = PRICING or Pricing({})
+
+        def mult(start_ts: float) -> float:
+            frac = 1.0 if ref_ts is None else min(max((start_ts - ref_ts) / 3600.0 / self.cooldown_h, 0.0), 1.0)
+            return (1 + pen_full * frac) / (1 + pen_full)
+
+        n, cands = len(window), []
+        for j in range(n):
+            start_ts = max(window[j]["start"].timestamp(), now_ts)
+            energy = energy_ref * mult(start_ts)
+            cnt = max(1, math.ceil(energy / slot_kwh))
+            if j + cnt > n:
+                continue
+            blk = window[j:j + cnt]
+            if any(blk[k]["end"] != blk[k + 1]["start"] for k in range(cnt - 1)):
+                continue
+            rem, cost = energy, 0.0
+            for sl in blk:
+                e = min(slot_kwh, rem)
+                cost += e * pr.total_ore(sl["ore"])
+                rem -= e
+            cands.append({"j": j, "blk": blk, "energy": energy, "cost": cost})
+        if not cands:
+            return None
+        best = min(cands, key=lambda c: (c["cost"], c["j"]))
+        now_c = next((c for c in cands if c["j"] == 0), None)
+        pick, why_now = best, False
+        saving = None
+        if now_c is not None:
+            saving = (now_c["cost"] - best["cost"]) / 100.0
+            if now_c is not best and saving < self.min_saving_sek:
+                pick, why_now = now_c, True
+        return {"pick": pick, "saving_sek": saving, "start_now_forced": why_now,
+                "best_cost_sek": best["cost"] / 100.0,
+                "now_cost_sek": (now_c["cost"] / 100.0) if now_c else None}
 
     def _choose(self, window: list, needed: int, now, charging: bool) -> list:
         """Return the list of slots to charge in."""
@@ -210,17 +308,24 @@ class TeslaSmartChargeRule(BaseRule):
         """Returns (decision, reason, extra). decision: True/False/None(hold)."""
         cs = st["car"]
         charging = st["charging"]
-        src = {"state_source": st["source"], "charging": charging}
+        age = cs.get("data_age_s")
+        src = {"state_source": st["source"], "charging": charging, "heating_only": bool(st.get("heating_only")),
+               "car_data_age_s": age}
 
         if not st["plugged_in"]:
             self._complete_battery = None
             return None, f"not plugged in ({st['source']})", src
         if not st["car_online"]:
-            return None, "car / Home Assistant offline — holding", src
+            if cs.get("battery_pct") is None:
+                return None, "car / Home Assistant offline and no last-known data — holding", src
+            src["using_last_known"] = True      # carry on with the last values Home Assistant gave us
 
         battery = cs.get("battery_pct")
         if battery is None:
             return None, "no battery data — holding", src
+        if st.get("power_flowing") and age is not None and age > STALE_HOLD_S:
+            return None, (f"car data is {age / 60:.0f} min old while the Wall Connector shows power — "
+                          f"not acting on a stale battery/limit"), src
 
         limit = cs.get("charge_limit_pct")
         if limit is None:
@@ -278,15 +383,37 @@ class TeslaSmartChargeRule(BaseRule):
             return None, "(fallback) price near average — holding", base
 
         power = st["power_kw"] if (charging and st["power_kw"] > 1) else self.power_kw
+        slot_kwh = power * 0.25
         kpp, kpp_src = self._kwh_per_pct()
-        energy_kwh = (target - battery) * kpp
-        needed = max(1, math.ceil(energy_kwh / (power * 0.25)))
+        energy_ref = (target - battery) * kpp                 # wall kWh for a fully cooled battery
         complete = max(s["end"] for s in window) >= deadline - timedelta(minutes=1)
 
-        chosen = self._choose(window, needed, now, charging)
+        # warm battery: right after driving, or while already charging
+        temp = self._outside_temp(cs)
+        pen_full = self.cold_pen * self._cold_factor(temp)
+        ref_candidates = [t for t in (self._arrival_ts, self._last_charging_ts) if t]
+        ref_ts = max(ref_candidates) if ref_candidates else None
+        now_ts = time.time()
+        frac_now = 1.0 if ref_ts is None else min(max((now_ts - ref_ts) / 3600.0 / self.cooldown_h, 0.0), 1.0)
+        energy_now = energy_ref * (1 + pen_full * frac_now) / (1 + pen_full)
+
+        res = None
+        if self.plan_mode == "contiguous":
+            res = self._plan_cost_aware(window, energy_ref, slot_kwh, now_ts, charging, ref_ts, pen_full)
+        if res:
+            chosen, energy_kwh = res["pick"]["blk"], res["pick"]["energy"]
+            needed = len(chosen)
+        else:
+            needed = max(1, math.ceil(energy_ref / slot_kwh))
+            energy_kwh = energy_ref
+            chosen = self._choose(window, needed, now, charging)
+        needed_now = max(1, math.ceil(energy_now / slot_kwh))
         extra = {
             **base,
             "plan_mode": self.plan_mode,
+            "outside_temp_c": temp,
+            "warm_battery_discount_pct": round((1 - (1 / (1 + pen_full))) * 100) if pen_full else 0,
+            "waiting_saves_sek": round(res["saving_sek"], 2) if res and res["saving_sek"] is not None else None,
             "needed_kwh": round(energy_kwh, 1),
             "kwh_per_pct": round(kpp, 3),
             "kwh_per_pct_source": kpp_src,
@@ -298,26 +425,52 @@ class TeslaSmartChargeRule(BaseRule):
             "plan_slots": [x["start"].isoformat() for x in sorted(chosen, key=lambda x: x["start"])],
         }
 
-        if needed >= len(window):
-            return True, f"deadline tight: need {needed} slots, {len(window)} left — charging now", \
+        if needed_now >= len(window):
+            return True, f"deadline tight: need {needed_now} slots, {len(window)} left — charging now", \
                 {**extra, "forced": True}
 
         chosen_starts = {s["start"] for s in chosen}
         current = next((s for s in window if s["start"] <= now < s["end"]), None)
         if current and current["start"] in chosen_starts:
+            if res and res["start_now_forced"]:
+                return True, (f"charging now: waiting would save only {res['saving_sek']:.2f} SEK "
+                              f"(< {self.min_saving_sek:g}) and a warm battery needs less energy"), extra
             return True, f"in planned block ({price_now:.0f} öre)", extra
 
         if charging and self.plan_mode != "contiguous":
             cutoff = max(s["ore"] for s in chosen)
             if price_now <= cutoff + self.stickiness:
                 return None, f"slightly above plan ({price_now:.0f} vs {cutoff:.0f}) — keep charging", extra
+        if res and res["saving_sek"] is not None:
+            return False, f"waiting for planned block — saves {res['saving_sek']:.2f} SEK vs charging now", extra
         return False, "waiting for planned block", extra
 
+    async def _freshen(self, st: dict) -> dict:
+        """Power is flowing but the car data is old (e.g. still the value from before you drove home): refresh it."""
+        age = st["car"].get("data_age_s")
+        if not (st["plugged_in"] and st.get("power_flowing") and age is not None and age > STALE_REFRESH_S):
+            return st
+        if time.time() - self._last_refresh_ts < 60:
+            return st
+        self._last_refresh_ts = time.time()
+        car = self.registry.get(self.car_id)
+        try:
+            log.info(f"[{self.name}] Car data is {age / 60:.0f} min old while power flows — asking Home Assistant to refresh")
+            await car.command("refresh", {})
+        except Exception as e:
+            log.warning(f"[{self.name}] refresh failed: {e}")
+        return self._read_state()
+
     async def evaluate(self) -> Optional[bool]:
-        st = self._read_state()
+        st = await self._freshen(self._read_state())
+        self._track(st)
         if st["charging"]:
             self._start_fails = 0          # a start worked (or car charges on its own)
         decision, reason, extra = self._decide(st)
+        if extra.get("using_last_known"):
+            reason += " [car data is stale: Home Assistant/car offline]"
+        if extra.get("heating_only"):
+            reason += " [Wall Connector shows power but the car is not charging: climate/preheat]"
 
         if (decision is not None and decision != st["charging"] and not extra.get("forced")
                 and time.time() - self._last_switch_ts < self.min_switch_s):
@@ -337,6 +490,18 @@ class TeslaSmartChargeRule(BaseRule):
         log.info(f"[{self.name}] {reason}"
                  + (f"  plan={extra['plan']}" if extra.get("plan") else ""))
         return decision
+
+    async def _verify(self, wanted_charging: bool):
+        """A minute after a command: did the Wall Connector actually follow?"""
+        await asyncio.sleep(60)
+        try:
+            now_charging = self._read_state()["charging"]
+        except Exception:
+            return
+        if now_charging != wanted_charging:
+            self._last_error = (f"{'start' if wanted_charging else 'stop'}_charging was accepted but the car is "
+                                f"{'not charging' if wanted_charging else 'still charging'} 60 s later")
+            log.warning(f"[{self.name}] {self._last_error}")
 
     async def apply(self, should_run: bool):
         car = self.registry.get(self.car_id)
@@ -363,6 +528,7 @@ class TeslaSmartChargeRule(BaseRule):
             await car.command(cmd, {})
             self._last_error = None
             self._last_switch_ts = time.time()
+            asyncio.create_task(self._verify(should_run))
             if should_run:
                 self._last_start_ts = time.time()
                 self._start_fails += 1

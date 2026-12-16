@@ -55,6 +55,9 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
+from api.pricing import Pricing
+from api.charge_state import effective_charging
+
 log = logging.getLogger("notifier")
 
 
@@ -120,8 +123,9 @@ def _fmt_duration(seconds: float) -> str:
 
 
 class ChargeNotifier:
-    def __init__(self, registry, get_automator, notif_cfg: dict):
+    def __init__(self, registry, get_automator, notif_cfg: dict, pricing_cfg: dict = None):
         notif_cfg = notif_cfg or {}
+        self.pricing       = Pricing(pricing_cfg)
         c = notif_cfg.get("charging", {}) or {}
         self.registry      = registry
         self.get_automator = get_automator
@@ -216,7 +220,7 @@ class ChargeNotifier:
         if not wc.get("online") or "charging" not in wc:
             return                                  # no reliable data: change nothing
         now = time.time()
-        charging = bool(wc.get("charging"))
+        charging, _heating = effective_charging(bool(wc.get("charging")), self._car())   # preheat is not charging
 
         # accumulate energy + spot cost while a session is running
         if self._state and self._last_tick:
@@ -310,7 +314,9 @@ class ChargeNotifier:
             lines.append(f"Power:       {wc['power_w'] / 1000:.1f} kW")
         if car.get("battery_pct") is not None:
             lim = car.get("charge_limit_pct")
-            lines.append(f"Battery:     {car['battery_pct']:.0f}% (last known)"
+            age = car.get("data_age_s")
+            old = f" — data {age / 60:.0f} min old, may be wrong" if age and age > 300 else ""
+            lines.append(f"Battery:     {car['battery_pct']:.0f}% (last known{old})"
                          + (f", limit {lim:.0f}%" if lim else ""))
 
         if rule.get("decision") is True:
@@ -343,8 +349,11 @@ class ChargeNotifier:
         lines.append(f"Energy added:  {kwh:.1f} kWh")
         if self._s_kwh > 0.05 and self._s_cost_ore > 0:
             avg_ore = self._s_cost_ore / self._s_kwh
-            lines.append(f"Spot cost:     ~{self._s_cost_ore / 100:.2f} SEK "
-                         f"(avg {avg_ore:.0f} öre/kWh; spot price only, excludes grid fees, tax and VAT)")
+            total_ore = self.pricing.total_from_sum(self._s_cost_ore, self._s_kwh)
+            lines.append(f"Total cost:    ~{total_ore / 100:.2f} SEK incl. energy tax and VAT"
+                         + (" (add supplier markup + grid fee under 'pricing' in config.json for an exact figure)"
+                            if self.pricing.incomplete else " (spot + markup + grid fee + energy tax + VAT)"))
+            lines.append(f"  of which spot price only: {self._s_cost_ore / 100:.2f} SEK (avg {avg_ore:.0f} öre/kWh, excl. VAT)")
         if car.get("battery_pct") is not None:
             lines.append(f"Battery:       {car['battery_pct']:.0f}% (last known, may lag a few minutes)")
 

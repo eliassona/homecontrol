@@ -61,7 +61,8 @@ class ElectricityPrice(BaseDevice):
       price_now_sek / price_now_ore, period_start, period_end,
       today_min_ore, today_max_ore, today_avg_ore,
       cheapest_periods, schedule_hourly (today, local HH:MM labels),
-      tomorrow_available, price_area, source
+      tomorrow_available, schedule_tomorrow (+ tomorrow_min/avg/max_ore, tomorrow_cheapest_hour),
+      known_hours_ahead, price_area, source
 
     get_slots() returns today's + tomorrow's slots as
       [{"start": aware datetime, "end": aware datetime, "ore": float}, ...]
@@ -78,7 +79,7 @@ class ElectricityPrice(BaseDevice):
         self._schedule_date: Optional[str] = None
         self._tomorrow: list = []
         self._tomorrow_date: Optional[str] = None
-        self._tomorrow_last_try: float = 0.0
+        self._tomorrow_last_try: float = float("-inf")      # never tried yet (monotonic() can be small after boot)
         self._fetch_lock = asyncio.Lock()
 
     # ── Internal ──────────────────────────────────────────────────────────
@@ -187,17 +188,41 @@ class ElectricityPrice(BaseDevice):
             for s in sorted_slots[:8]
         ]
 
-        schedule_15min = []
-        for s in self._schedule:
-            try:
-                local = datetime.fromisoformat(s["time_start"]).astimezone(LOCAL_TZ)
-                schedule_15min.append({
-                    "time":      local.strftime("%H:%M"),
-                    "ore":       round(s.get("SEK_per_kWh", 0) * 100, 2),
-                    "full_hour": local.minute == 0,
-                })
-            except Exception:
-                continue
+        def label(raw: list) -> list:
+            out = []
+            for s_ in raw:
+                try:
+                    local = datetime.fromisoformat(s_["time_start"]).astimezone(LOCAL_TZ)
+                    out.append({
+                        "time":      local.strftime("%H:%M"),
+                        "ore":       round(s_.get("SEK_per_kWh", 0) * 100, 2),
+                        "full_hour": local.minute == 0,
+                    })
+                except Exception:
+                    continue
+            return out
+
+        schedule_15min = label(self._schedule)
+
+        # Tomorrow (published ~13:00): same format, plus statistics and the cheapest hour
+        schedule_tomorrow = label(self._tomorrow)
+        tomorrow = {"tomorrow_date": self._tomorrow_date if schedule_tomorrow else None}
+        if schedule_tomorrow:
+            t_ore = [x["ore"] for x in schedule_tomorrow]
+            tomorrow.update({
+                "tomorrow_min_ore": round(min(t_ore), 2),
+                "tomorrow_max_ore": round(max(t_ore), 2),
+                "tomorrow_avg_ore": round(sum(t_ore) / len(t_ore), 2),
+            })
+            if len(t_ore) >= 4:                       # cheapest 1-hour window (4 consecutive slots)
+                best_i = min(range(len(t_ore) - 3), key=lambda i: sum(t_ore[i:i + 4]))
+                tomorrow["tomorrow_cheapest_hour"] = {
+                    "start": schedule_tomorrow[best_i]["time"],
+                    "end": (datetime.strptime(schedule_tomorrow[best_i]["time"], "%H:%M") + timedelta(hours=1)).strftime("%H:%M"),
+                    "avg_ore": round(sum(t_ore[best_i:best_i + 4]) / 4, 2),
+                }
+        slots = self.get_slots()
+        hours_ahead = round((slots[-1]["end"] - now).total_seconds() / 3600, 1) if slots else None
 
         return {
             "price_now_sek":      price_sek,
@@ -209,7 +234,10 @@ class ElectricityPrice(BaseDevice):
             "today_avg_ore":      today_avg,
             "cheapest_periods":   cheapest,
             "schedule_hourly":    schedule_15min,
+            "schedule_tomorrow":  schedule_tomorrow,
+            "known_hours_ahead":  hours_ahead,
             "tomorrow_available": bool(self._tomorrow),
+            **tomorrow,
             "price_area":         self.price_area,
             "source":             "elprisetjustnu.se",
         }

@@ -324,9 +324,12 @@
         </div>
         <div class="miner-stats">
           <div class="stat"><div class="stat-label">Energy charged</div><div class="stat-val" id="ch-kwh">—</div></div>
-          <div class="stat"><div class="stat-label">Spot cost</div><div class="stat-val" id="ch-cost">—</div></div>
-          <div class="stat"><div class="stat-label">Avg price</div><div class="stat-val" id="ch-avg">—</div></div>
+          <div class="stat"><div class="stat-label">Total cost incl. tax &amp; VAT</div><div class="stat-val" id="ch-total">—</div></div>
+          <div class="stat"><div class="stat-label">Spot cost (excl. VAT)</div><div class="stat-val" id="ch-cost" style="color:var(--muted)">—</div></div>
+          <div class="stat"><div class="stat-label">Avg total price</div><div class="stat-val" id="ch-avg">—</div></div>
           <div class="stat"><div class="stat-label">Time charging</div><div class="stat-val" id="ch-time">—</div></div>
+          <div class="stat"><div class="stat-label">vs charging from midnight</div><div class="stat-val" id="ch-saved">—</div>
+            <div id="ch-saved-sub" style="font-size:10px;color:var(--muted);font-family:var(--mono);margin-top:2px"></div></div>
         </div>
         <canvas id="ch-chart" style="width:100%;height:150px;margin-top:18px;display:block"></canvas>
         <div id="ch-legend" style="display:flex;flex-wrap:wrap;gap:14px;margin-top:8px;font-size:10px;color:var(--muted);font-family:var(--mono)">
@@ -336,7 +339,27 @@
           <span><i style="display:inline-block;width:9px;height:4px;background:var(--accent3);border-radius:2px"></i> planned</span>
         </div>
         <div id="ch-sessions" style="margin-top:14px"></div>
+        <details id="ch-decisions-wrap" style="margin-top:12px">
+          <summary style="cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)">Decision log &mdash; why it charged or waited</summary>
+          <div id="ch-decisions" style="max-height:220px;overflow:auto;margin-top:8px"></div>
+        </details>
         <div class="pool-bar" id="ch-note" style="margin-top:12px;padding-top:12px">—</div>
+      </div>
+    </div>
+
+    <!-- Charging cost over time (daily summaries kept forever) -->
+    <div id="charge-cost-section" style="display:none">
+      <div class="section-label">Charging cost</div>
+      <div class="miner-panel">
+        <div class="miner-header">
+          <h2>Cost of charging the Tesla</h2>
+          <span class="badge" id="cc-since" style="background:rgba(255,255,255,0.06);color:var(--muted)">—</span>
+        </div>
+        <div class="miner-stats" id="cc-totals"></div>
+        <div id="cc-tabs" style="display:flex;gap:8px;margin:18px 0 10px"></div>
+        <canvas id="cc-chart" style="width:100%;height:140px;display:block"></canvas>
+        <div id="cc-table" style="margin-top:12px"></div>
+        <div class="pool-bar" id="cc-note" style="margin-top:12px;padding-top:12px">—</div>
       </div>
     </div>
 
@@ -410,6 +433,21 @@
           <span id="price-cheapest" style="color:var(--text); font-family:var(--mono)">—</span>
         </div>
         <canvas id="price-chart" style="display:none; width:100%; height:100px; margin-top:18px"></canvas>
+        <div id="price-tomorrow" style="display:none;margin-top:20px;padding-top:16px;border-top:1px solid var(--border)">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+            <span class="stat-label" style="margin:0">Tomorrow</span>
+            <span class="badge online" id="price-tomorrow-date">—</span>
+            <span id="price-known-ahead" style="font-family:var(--mono);font-size:10px;color:var(--muted)"></span>
+          </div>
+          <div class="miner-stats">
+            <div class="stat"><div class="stat-label">Min</div><div class="stat-val" id="price-t-min" style="color:var(--accent2)">—</div></div>
+            <div class="stat"><div class="stat-label">Avg</div><div class="stat-val" id="price-t-avg">—</div></div>
+            <div class="stat"><div class="stat-label">Max</div><div class="stat-val" id="price-t-max" style="color:var(--danger)">—</div></div>
+            <div class="stat"><div class="stat-label">Cheapest hour</div><div class="stat-val" id="price-t-hour" style="color:var(--accent2)">—</div></div>
+          </div>
+          <canvas id="price-chart-tomorrow" style="width:100%;height:100px;margin-top:14px;display:block"></canvas>
+        </div>
+        <div id="price-tomorrow-note" class="pool-bar" style="margin-top:14px;padding-top:12px">Tomorrow&rsquo;s prices are published around 13:00.</div>
       </div>
     </div>
 
@@ -664,6 +702,18 @@
       <div id="appliances-grid" class="cards" style="grid-template-columns:repeat(auto-fill,minmax(280px,1fr))"></div>
     </div>
 
+    <!-- Robot vacuum (Roborock via Home Assistant) -->
+    <div id="vacuum-section" style="display:none">
+      <div class="section-label">Robot vacuum</div>
+      <div id="vacuum-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
+    </div>
+
+    <!-- Laundry (LG ThinQ washer/dryer via Home Assistant) -->
+    <div id="laundry-section" style="display:none">
+      <div class="section-label">Laundry</div>
+      <div id="laundry-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
+    </div>
+
     <!-- Coming soon -->
     <div>
       <div class="section-label">Coming soon</div>
@@ -699,6 +749,7 @@
 </div>
 
 <script>
+const PRICE_TZ = 'Europe/Stockholm';   // price labels are Stockholm time: never use the browser's own timezone for them
 const API = '';  // empty = same origin; set to 'http://raspberrypi.local:8000' for remote Pi
 
 // ── Config (loaded from server on boot) ───────────────────────────────────
@@ -1333,6 +1384,496 @@ async function haPress(appId, role) {
   }
 }
 
+// ── Robot vacuum (Roborock) ──────────────────────────────────────────────────
+const VAC_STATES = {
+  cleaning: ['Cleaning', 'var(--accent2)'], segment_cleaning: ['Cleaning rooms', 'var(--accent2)'],
+  zoned_cleaning: ['Cleaning zone', 'var(--accent2)'], spot_cleaning: ['Spot cleaning', 'var(--accent2)'],
+  docked: ['Docked', 'var(--accent3)'], charging: ['Charging', 'var(--accent3)'],
+  returning: ['Returning to dock', 'var(--accent)'], paused: ['Paused', 'var(--accent)'],
+  idle: ['Idle', 'var(--muted)'], error: ['Error', 'var(--danger)'],
+};
+
+function vacMk(tag, css, text) {
+  const n = document.createElement(tag);
+  if (css) n.style.cssText = css;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function vacStat(label, value, color) {
+  const box = vacMk('div');
+  box.className = 'stat';
+  const l = vacMk('div', null, label); l.className = 'stat-label';
+  const v = vacMk('div', color ? `color:${color};font-size:14px` : 'font-size:14px', value); v.className = 'stat-val';
+  box.appendChild(l); box.appendChild(v);
+  return box;
+}
+
+function vacWhen(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  const t = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return 'Today ' + t;
+  const y = new Date(now); y.setDate(now.getDate() - 1);
+  if (d.toDateString() === y.toDateString()) return 'Yesterday ' + t;
+  return d.toLocaleDateString([], {weekday: 'short', day: 'numeric', month: 'short'}) + ' ' + t;
+}
+
+function vacuumCard(v, keepOpen) {
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, v.name || 'Robot vacuum'));
+  const badge = vacMk('span'); badge.className = 'badge';
+  const raw = String(v.state || '').toLowerCase();
+  const known = VAC_STATES[raw];
+  const label = !v.online ? 'OFFLINE' : (known ? known[0] : (raw ? raw.replace(/_/g, ' ') : '—'));
+  const col = !v.online ? 'var(--danger)' : (known ? known[1] : 'var(--muted)');
+  badge.textContent = label.toUpperCase();
+  badge.style.cssText = `background:rgba(255,255,255,0.06);color:${col}`;
+  head.appendChild(badge);
+  card.appendChild(head);
+
+  if (!v.online) {
+    card.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', v.error || 'Home Assistant unreachable'));
+    return card;
+  }
+
+  // battery, fan speed, room
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const bat = v.battery_pct;
+  const big = vacMk('span', null, bat != null ? Math.round(bat) : '—'); big.className = 'hashrate-big';
+  big.style.color = bat == null ? 'var(--muted)' : bat >= 50 ? 'var(--accent2)' : bat >= 20 ? 'var(--accent)' : 'var(--danger)';
+  row.appendChild(big);
+  const unit = vacMk('span', null, '%'); unit.className = 'hashrate-unit'; row.appendChild(unit);
+  const sub = [v.fan_speed ? 'suction: ' + String(v.fan_speed).replace(/_/g, ' ') : null,
+               v.current_room ? 'room: ' + v.current_room : null].filter(Boolean).join('  \u00b7  ');
+  const subEl = vacMk('span', 'margin-left:10px', sub); subEl.className = 'hashrate-label'; row.appendChild(subEl);
+  card.appendChild(row);
+
+  if (v.vacuum_error) card.appendChild(vacMk('div',
+    'background:rgba(255,91,91,0.12);color:var(--danger);border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:12px',
+    '\u26a0 ' + v.vacuum_error));
+
+  // stats
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (l, val, c) => { if (val != null && val !== '') grid.appendChild(vacStat(l, val, c)); };
+  if (v.status && String(v.status).toLowerCase() !== raw) add('Status', String(v.status).replace(/_/g, ' '));
+  const area = v.cleaning_area != null ? `${Math.round(v.cleaning_area)} ${v.cleaning_area_unit}` : null;
+  const mins = v.cleaning_minutes != null ? `${v.cleaning_minutes} min` : null;
+  add(raw === 'cleaning' ? 'This clean' : 'Last clean', [area, mins].filter(Boolean).join(' \u00b7 ') || null);
+  add('Last cleaned', vacWhen(v.last_clean_end) || vacWhen(v.last_clean_begin));
+  const tot = [v.total_area != null ? `${Math.round(v.total_area)} ${v.cleaning_area_unit}` : null,
+               v.cleaning_count != null ? `${v.cleaning_count} runs` : null].filter(Boolean).join(' \u00b7 ');
+  add('Total', tot || null);
+  const m = v.mop || {};
+  const mopBits = [m.attached === true ? 'mop on' : m.attached === false ? 'mop off' : null,
+                   m.water_box === false ? 'water tank out' : null,
+                   m.drying_minutes ? `drying ${m.drying_minutes} min` : null].filter(Boolean);
+  add('Mop', mopBits.join(' \u00b7 ') || null);
+  if (m.water_shortage) add('Water', 'LOW \u2014 refill', 'var(--danger)');
+  add('Mop mode', [m.mode, m.intensity].filter(Boolean).map(x => String(x).replace(/_/g, ' ')).join(' \u00b7 ') || null);
+  add('Dock status', v.dock_status && !['none', 'ok'].includes(String(v.dock_status).toLowerCase()) ? String(v.dock_status).replace(/_/g, ' ') : null);
+  (v.extras || []).forEach(x => add(x.label, `${x.value}${x.unit ? ' ' + x.unit : ''}`));
+  card.appendChild(grid);
+
+  // consumables
+  if ((v.consumables || []).length) {
+    const wrap = vacMk('div', 'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px');
+    v.consumables.forEach(c => {
+      const warn = c.key === 'sensor_dirty' ? 5 : 20, crit = c.key === 'sensor_dirty' ? 1 : 5;
+      const cc = c.hours_left <= crit ? 'var(--danger)' : c.hours_left <= warn ? 'var(--accent)' : 'var(--accent2)';
+      const chip = vacMk('span', `font-family:var(--mono);font-size:11px;padding:4px 10px;border-radius:20px;` +
+        `background:rgba(255,255,255,0.05);color:${cc}`, `${c.label} ${Math.round(c.hours_left)} h left`);
+      wrap.appendChild(chip);
+    });
+    card.appendChild(wrap);
+  }
+
+  // dock: every value of the dock device (water tanks, dust bag, mop washing ...)
+  if ((v.dock_entities || []).length) {
+    card.appendChild(vacMk('div', 'font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:16px 0 8px', 'Dock'));
+    const dg = vacMk('div'); dg.className = 'miner-stats';
+    v.dock_entities.forEach(x => {
+      const st = String(x.state);
+      const val = ['unavailable', 'unknown'].includes(st) ? '\u2014'
+                : st === 'on' ? 'On' : st === 'off' ? 'Off'
+                : st.replace(/_/g, ' ') + (x.unit ? ' ' + x.unit : '');
+      dg.appendChild(vacStat(x.short || x.name, val));
+    });
+    card.appendChild(dg);
+  }
+
+  // everything Home Assistant exposes for this vacuum
+  if ((v.discovered || []).length) {
+    const det = vacMk('details', 'margin-top:12px');
+    det.dataset.vid = v.id; if (keepOpen) det.open = true;
+    det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)',
+      `All values from Home Assistant (${v.discovered.filter(x => x.group !== 'dock').length} + dock)`));
+    const list = vacMk('div', 'max-height:220px;overflow:auto;margin-top:8px');
+    v.discovered.forEach(x => {
+      if (x.group === 'dock') return;       // already shown in the Dock section
+      const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);' +
+        'font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+      r.title = x.entity_id;
+      r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+      r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+      list.appendChild(r);
+    });
+    det.appendChild(list);
+    card.appendChild(det);
+  }
+  return card;
+}
+
+function renderVacuums(devices) {
+  const section = el('vacuum-section'), grid = el('vacuum-grid');
+  const vacs = Object.entries(devices).filter(([, d]) => d && d.device_type === 'vacuum').map(([id, d]) => ({id, ...d}));
+  if (!vacs.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  grid.innerHTML = '';
+  vacs.forEach(v => grid.appendChild(vacuumCard(v, open.has(v.id))));
+}
+
+// ── Laundry (LG ThinQ washer / dryer) ────────────────────────────────────────
+const LAUNDRY_RUNNING = ['running', 'washing', 'prewash', 'soaking', 'detecting', 'detergent_amount', 'dispensing', 'rinsing', 'rinse_hold',
+  'add_drain', 'spinning', 'drying', 'steam_softening', 'refreshing', 'frozen_prevent_running', 'cooling', 'steam', 'preparing'];
+
+function laundryState(raw) {
+  const s = String(raw || '').toLowerCase();
+  if (LAUNDRY_RUNNING.includes(s)) return [s === 'running' ? 'Running' : 'Running \u00b7 ' + s.replace(/_/g, ' '), 'var(--accent2)', true];
+  if (['pause', 'paused', 'frozen_prevent_pause'].includes(s)) return ['Paused', 'var(--accent)', false];
+  if (s === 'end' || s === 'finished' || s === 'complete') return ['Finished', 'var(--accent3)', false];
+  if (['power_off', 'off', 'sleep'].includes(s)) return ['Off', 'var(--muted)', false];
+  if (['standby', 'initial', 'frozen_prevent_initial', 'idle', 'ready', 'power_on'].includes(s)) return ['Ready', 'var(--muted)', false];
+  if (s === 'error') return ['Error', 'var(--danger)', false];
+  if (['reserved', 'reservation', 'delayed', 'delay'].includes(s)) return ['Delayed start', 'var(--accent)', false];
+  return [s ? s.replace(/_/g, ' ') : '\u2014', 'var(--muted)', false];
+}
+
+function fmtHM(min) {
+  const h = Math.floor(min / 60), m = Math.round(min % 60);
+  return h ? `${h}:${String(m).padStart(2, '0')}` : String(m);
+}
+
+// Cost of the appliance's energy (from the recorder: exact where HomeControl saw it, estimated otherwise)
+const _laundryCosts = {};
+let _laundryCostsTs = 0;
+
+async function loadLaundryCosts(devices) {
+  if (Date.now() - _laundryCostsTs < 60000) return;
+  _laundryCostsTs = Date.now();
+  const ids = Object.entries(devices).filter(([, d]) => d && d.device_type === 'laundry').map(([id]) => id);
+  let changed = false;
+  for (const id of ids) {
+    try {
+      const r = await fetch(`${API}/api/appliances/${id}/costs`);
+      if (r.ok) { _laundryCosts[id] = await r.json(); changed = true; }
+    } catch (e) { /* cost is optional */ }
+  }
+  if (changed && window._lastDevices) renderLaundry(window._lastDevices);
+}
+
+function laundryCard(v, keepOpen) {
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, v.name || 'Appliance'));
+  const [label, col, running] = !v.online ? ['Offline', 'var(--danger)', false] : laundryState(v.state);
+  const badge = vacMk('span', `background:rgba(255,255,255,0.06);color:${col}`, label.toUpperCase());
+  badge.className = 'badge'; head.appendChild(badge);
+  card.appendChild(head);
+
+  if (!v.online) {
+    card.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', v.error || 'Home Assistant unreachable'));
+    return card;
+  }
+  if (v.appliance_error) card.appendChild(vacMk('div',
+    'background:rgba(255,91,91,0.12);color:var(--danger);border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:12px',
+    '\u26a0 ' + v.appliance_error));
+
+  // time left + estimated finish
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const hasTime = running && v.remaining_min != null;
+  const done = label === 'Finished';
+  const big = vacMk('span', null, hasTime ? fmtHM(v.remaining_min) : done ? 'Done' : '\u2014'); big.className = 'hashrate-big';
+  big.style.color = running ? 'var(--accent)' : done ? 'var(--accent3)' : 'var(--muted)';
+  row.appendChild(big);
+  if (hasTime) {
+    const u = vacMk('span', null, v.remaining_min >= 60 ? 'h left' : 'min left'); u.className = 'hashrate-unit'; row.appendChild(u);
+    if (v.finishes_at) {
+      const f = vacMk('span', 'margin-left:10px', 'done ~' + new Date(v.finishes_at).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}));
+      f.className = 'hashrate-label'; row.appendChild(f);
+    }
+  } else if (!done && v.last_run) {
+    const lrc = (_laundryCosts[v.id] || {}).last_run;
+    const f = vacMk('span', 'margin-left:6px', 'last run: ' + vacWhen(v.last_run.start) + ' \u00b7 ' + fmtMin(v.last_run.minutes) +
+      (lrc ? ` \u00b7 ${lrc.kwh.toFixed(2)} kWh \u00b7 ${lrc.cost_sek.toFixed(2)} SEK` : ''));
+    f.className = 'hashrate-label'; row.appendChild(f);
+  } else if (v.delay_start_min || v.delay_end_min) {
+    const m = v.delay_start_min || v.delay_end_min;
+    const f = vacMk('span', 'margin-left:6px', (v.delay_start_min ? 'starts in ' : 'ends in ') + fmtHM(m) + (m >= 60 ? ' h' : ' min'));
+    f.className = 'hashrate-label'; row.appendChild(f);
+  }
+  card.appendChild(row);
+
+  if (running && v.progress_pct != null) {
+    const bar = vacMk('div', 'height:6px;background:rgba(255,255,255,0.08);border-radius:99px;overflow:hidden;margin:0 0 14px');
+    bar.appendChild(vacMk('div', `height:100%;width:${v.progress_pct}%;background:var(--accent2);border-radius:99px`));
+    card.appendChild(bar);
+  }
+
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (l, val, c) => { if (val != null && val !== '') grid.appendChild(vacStat(l, val, c)); };
+  const clean = x => x == null ? null : String(x).replace(/_/g, ' ');
+  add('Course', clean(v.course));
+  add('Temperature', v.temperature);
+  add('Spin', v.spin);
+  add('Rinse', clean(v.rinse));
+  add('Soil', clean(v.soil));
+  add('Door', v.door_open === true ? 'Open' : v.door_open === false ? 'Closed' : clean(v.door));
+  add('Child lock', v.child_lock == null ? null : v.child_lock ? 'On' : 'Off');
+  add('Remote start', v.remote_start == null ? null : v.remote_start ? 'Enabled' : 'Off');
+  add('Cycles run', v.cycle_count);
+  add('Operation', clean(v.operation));
+  add('Power', v.powered == null ? null : v.powered ? 'On' : 'Off');
+  add('Delay timer', v.delay_setting_h ? `${v.delay_setting_h} h` : null);
+  (v.extras || []).forEach(x => add(x.label, `${x.value}${x.unit ? ' ' + x.unit : ''}`));
+  card.appendChild(grid);
+
+  // last notification / last error reported by the appliance (LG event entities)
+  const ev = [['Last notification', v.last_notification], ['Last error', v.last_error_event]]
+    .filter(([, e]) => e && (e.type || e.at));
+  if (ev.length) {
+    const eg2 = vacMk('div'); eg2.className = 'miner-stats'; eg2.style.marginTop = '14px';
+    ev.forEach(([l, e]) => eg2.appendChild(vacStat(l, (e.type ? e.type + ' \u00b7 ' : '') + (vacWhen(e.at) || ''))));
+    card.appendChild(eg2);
+  }
+
+  // energy use
+  const en = v.energy_kwh || {};
+  if (Object.values(en).some(x => x != null)) {
+    card.appendChild(vacMk('div', 'font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:16px 0 8px', 'Energy'));
+    const eg = vacMk('div'); eg.className = 'miner-stats';
+    const fe = x => x == null ? null : (x >= 10 ? x.toFixed(1) : x.toFixed(2)) + ' kWh';
+    const cs = _laundryCosts[v.id] || {};
+    let anyEstimate = false;
+    [['Today', 'today', en.today], ['Yesterday', 'yesterday', en.yesterday],
+     ['This month', 'month', en.month], ['Last month', 'last_month', en.last_month]].forEach(([l, key, x]) => {
+      if (x == null) return;
+      const box = vacStat(l, fe(x));
+      const c = cs[key];
+      if (c && c.cost_sek != null) {
+        if (!c.exact) anyEstimate = true;
+        box.appendChild(vacMk('div', 'font-family:var(--mono);font-size:12px;color:var(--accent);margin-top:2px',
+          (c.exact ? '' : '~') + c.cost_sek.toFixed(2) + ' SEK'));
+      }
+      eg.appendChild(box);
+    });
+    card.appendChild(eg);
+    if (Object.keys(cs).length) card.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:8px',
+      'Cost incl. grid fee, energy tax and VAT. ' + (anyEstimate
+        ? '~ = partly estimated: energy HomeControl did not see being used is priced at the period\u2019s average price.'
+        : 'Priced at the spot price when the energy was used.')));
+  }
+
+  // recent activity (what Home Assistant calls "Activity")
+  if ((v.recent || []).length) {
+    const act = vacMk('details', 'margin-top:12px');
+    act.dataset.vid = v.id + ':activity'; if (keepOpen && keepOpen.has && keepOpen.has(v.id + ':activity')) act.open = true;
+    act.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', 'Recent activity'));
+    const al = vacMk('div', 'margin-top:8px');
+    v.recent.forEach(x => {
+      const r = vacMk('div', 'display:flex;justify-content:space-between;font-family:var(--mono);font-size:11px;' +
+        'padding:3px 0;border-bottom:1px solid var(--border)');
+      r.appendChild(vacMk('span', 'color:var(--muted)', vacWhen(x.t)));
+      r.appendChild(vacMk('span', null, String(x.state).replace(/_/g, ' ')));
+      al.appendChild(r);
+    });
+    act.appendChild(al); card.appendChild(act);
+  }
+
+  if ((v.discovered || []).length) {
+    const det = vacMk('details', 'margin-top:12px');
+    det.dataset.vid = v.id; if (keepOpen === true || (keepOpen && keepOpen.has && keepOpen.has(v.id))) det.open = true;
+    det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)',
+      `All values from Home Assistant (${v.discovered.length})`));
+    const list = vacMk('div', 'max-height:220px;overflow:auto;margin-top:8px');
+    v.discovered.forEach(x => {
+      const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);' +
+        'font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+      r.title = x.entity_id;
+      r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+      r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+      list.appendChild(r);
+    });
+    det.appendChild(list);
+    card.appendChild(det);
+  }
+  return card;
+}
+
+function renderLaundry(devices) {
+  const section = el('laundry-section'), grid = el('laundry-grid');
+  const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'laundry').map(([id, d]) => ({id, ...d}));
+  if (!items.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  grid.innerHTML = '';
+  items.forEach(v => grid.appendChild(laundryCard(v, open)));
+}
+
+// ── Charging cost over time ──────────────────────────────────────────────────
+let _ccData = null, _ccView = 'days', _ccLastLoad = 0, _ccPoints = [];
+const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const fSek = x => (x >= 100 ? Math.round(x).toString() : x.toFixed(2)) + ' SEK';
+
+async function loadChargeCosts(force) {
+  if (!force && Date.now() - _ccLastLoad < 300000) { if (_ccData) drawCostChart(-1); return; }
+  _ccLastLoad = Date.now();
+  try {
+    const res = await fetch(`${API}/api/charging/costs?days=60`);
+    if (!res.ok) { el('charge-cost-section').style.display = 'none'; return; }
+    _ccData = await res.json();
+    renderChargeCosts();
+  } catch (e) { /* optional card */ }
+}
+
+function ccBuildPoints() {
+  const d = _ccData; if (!d) return [];
+  const empty = (label, title) => ({label, title, cost: 0, kwh: 0, avg: null, sessions: 0, saved: null, has: false});
+  const fill = (x, label, title) => ({label, title, cost: x.cost_total_sek, kwh: x.kwh,
+    avg: x.avg_total_ore != null ? x.avg_total_ore : (x.kwh > 0.01 ? x.cost_total_sek * 100 / x.kwh : null),
+    sessions: x.sessions, saved: x.saved_sek, has: true});
+  const today = new Date(d.today + 'T12:00:00');
+  const pts = [];
+  if (_ccView === 'days') {
+    const by = Object.fromEntries(d.daily.map(x => [x.date, x]));
+    for (let i = 29; i >= 0; i--) {
+      const t = new Date(today); t.setDate(t.getDate() - i);
+      const key = t.toLocaleDateString('sv-SE');
+      const title = `${t.getDate()} ${MONTHS[t.getMonth()]}`;
+      pts.push(by[key] ? fill(by[key], String(t.getDate()), title) : empty(String(t.getDate()), title));
+    }
+  } else if (_ccView === 'months') {
+    const by = Object.fromEntries(d.monthly.map(x => [x.month, x]));
+    for (let i = 11; i >= 0; i--) {
+      const t = new Date(today.getFullYear(), today.getMonth() - i, 1, 12);
+      const key = t.toLocaleDateString('sv-SE').slice(0, 7);
+      const title = `${MONTHS[t.getMonth()]} ${t.getFullYear()}`;
+      pts.push(by[key] ? fill(by[key], MONTHS[t.getMonth()], title) : empty(MONTHS[t.getMonth()], title));
+    }
+  } else {
+    const by = Object.fromEntries(d.yearly.map(x => [x.year, x]));
+    const first = d.yearly.length ? parseInt(d.yearly[0].year, 10) : today.getFullYear();
+    for (let y = first; y <= today.getFullYear(); y++) {
+      pts.push(by[String(y)] ? fill(by[String(y)], String(y), String(y)) : empty(String(y), String(y)));
+    }
+  }
+  return pts;
+}
+
+function drawCostChart(hover) {
+  const canvas = el('cc-chart');
+  if (!canvas || !_ccPoints.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.offsetWidth, H = canvas.offsetHeight || 140, LABEL_H = 16;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+  const BAR_H = H - LABEL_H - 6;
+  const maxV = Math.max(...(_ccPoints.map(p => p.cost)), 1) * 1.12;
+  const n = _ccPoints.length, slot = W / n, bw = Math.max(Math.min(slot - 3, 46), 2);
+  _ccPoints.forEach((p, i) => {
+    const x = i * slot + (slot - bw) / 2, h = p.cost > 0 ? Math.max((p.cost / maxV) * BAR_H, 2) : 0;
+    ctx.fillStyle = i === hover ? '#ffffff' : 'rgba(47,214,160,0.8)';
+    if (h > 0) ctx.fillRect(x, 6 + BAR_H - h, bw, h);
+    else { ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fillRect(x, 6 + BAR_H - 2, bw, 2); }
+    const every = n > 20 ? 5 : 1;
+    if (i % every === 0 || i === n - 1) {
+      ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(p.label, x + bw / 2, H - 3);
+    }
+  });
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'left';
+  ctx.fillText(fSek(maxV / 1.12), 2, 11);
+  if (hover >= 0 && hover < n) {
+    const p = _ccPoints[hover];
+    const label = p.has ? `${p.title}: ${fSek(p.cost)} \u00b7 ${p.kwh.toFixed(1)} kWh${p.avg != null ? ' \u00b7 ' + Math.round(p.avg) + ' \u00f6re/kWh' : ''}` : `${p.title}: no charging`;
+    ctx.font = '10px DM Mono, monospace';
+    const tw = ctx.measureText(label).width, PAD = 6;
+    const bx = Math.min(Math.max(hover * slot + slot / 2 - tw / 2 - PAD, 0), W - tw - PAD * 2);
+    ctx.fillStyle = 'rgba(25,29,40,0.95)'; ctx.beginPath(); ctx.roundRect(bx, 16, tw + PAD * 2, 20, 4); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.textAlign = 'left'; ctx.fillText(label, bx + PAD, 30);
+  }
+}
+
+function renderChargeCosts() {
+  const d = _ccData; if (!d) return;
+  el('charge-cost-section').style.display = '';
+  setText('cc-since', d.since ? 'since ' + d.since : 'no data yet');
+
+  // totals
+  const box = el('cc-totals'); box.innerHTML = '';
+  [['This month', d.totals.this_month], ['Last month', d.totals.last_month],
+   ['This year', d.totals.this_year], ['All time', d.totals.all_time]].forEach(([label, t]) => {
+    const s = vacStat(label, t.days ? fSek(t.cost_total_sek) : '\u2014');
+    if (t.days) s.appendChild(vacMk('div', 'font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px',
+      `${t.kwh.toFixed(1)} kWh` + (t.avg_total_ore != null ? ` \u00b7 ${Math.round(t.avg_total_ore)} \u00f6re/kWh` : '')));
+    box.appendChild(s);
+  });
+
+  // tabs
+  const tabs = el('cc-tabs'); tabs.innerHTML = '';
+  [['days', 'Last 30 days'], ['months', 'Last 12 months'], ['years', 'Years']].forEach(([key, text]) => {
+    const b = vacMk('button', `font-family:var(--mono);font-size:11px;padding:5px 12px;border-radius:20px;cursor:pointer;` +
+      `border:1px solid var(--border2);background:${_ccView === key ? 'rgba(47,214,160,0.15)' : 'transparent'};` +
+      `color:${_ccView === key ? 'var(--accent2)' : 'var(--muted)'}`, text);
+    b.type = 'button';
+    b.onclick = () => { _ccView = key; renderChargeCosts(); };
+    tabs.appendChild(b);
+  });
+
+  _ccPoints = ccBuildPoints();
+  drawCostChart(-1);
+
+  // table of the periods that have data (newest first)
+  const tbl = el('cc-table'); tbl.innerHTML = '';
+  const withData = _ccPoints.filter(p => p.has).reverse().slice(0, _ccView === 'days' ? 10 : 12);
+  if (!withData.length) tbl.appendChild(vacMk('div', 'font-size:12px;color:var(--muted)', 'No charging recorded in this period yet.'));
+  withData.forEach(p => {
+    const row = vacMk('div', 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:7px 0;' +
+      'border-bottom:1px solid var(--border);font-size:12px');
+    row.appendChild(vacMk('span', 'font-family:var(--mono)', p.title));
+    const right = vacMk('span', 'font-family:var(--mono);color:var(--muted)',
+      [fSek(p.cost), p.kwh.toFixed(1) + ' kWh', p.avg != null ? Math.round(p.avg) + ' \u00f6re/kWh' : null,
+       p.sessions ? p.sessions + (p.sessions === 1 ? ' session' : ' sessions') : null].filter(Boolean).join('  \u00b7  '));
+    row.appendChild(right);
+    if (p.saved != null) {
+      const sv = vacMk('span', `font-family:var(--mono);color:${p.saved >= 0 ? 'var(--accent2)' : 'var(--danger)'}`,
+        `${p.saved >= 0 ? '+' : '\u2212'}${Math.abs(p.saved).toFixed(2)} vs midnight`);
+      row.appendChild(sv);
+    }
+    tbl.appendChild(row);
+  });
+
+  let note = 'Cost = (spot + markup + grid fee + energy tax) + VAT, from the energy the Wall Connector measured. Excludes fixed monthly fees. ';
+  if (d.pricing && d.pricing.incomplete) note += 'Supplier markup and grid fee are not set (see "pricing" in config.json), so this is a lower bound. ';
+  const sv = d.totals.all_time;
+  if (sv.saved_sek != null) note += `Compared with charging from midnight: ${sv.saved_sek >= 0 ? 'saved' : 'paid'} ${Math.abs(sv.saved_sek).toFixed(2)} SEK over ${sv.saved_days} day(s) with recorded prices.`;
+  setText('cc-note', note);
+}
+
+(function() {
+  const c = document.getElementById('cc-chart');
+  c.addEventListener('mousemove', e => {
+    if (!_ccPoints.length) return;
+    const r = c.getBoundingClientRect();
+    drawCostChart(Math.min(Math.max(Math.floor((e.clientX - r.left) / (r.width / _ccPoints.length)), 0), _ccPoints.length - 1));
+  });
+  c.addEventListener('mouseleave', () => drawCostChart(-1));
+})();
+
 // ── Charging today (history) ─────────────────────────────────────────────────
 let _chHistory = null, _chLastLoad = 0;
 
@@ -1369,9 +1910,24 @@ function renderChargeHistory(d) {
 
   const t = d.totals;
   setText('ch-kwh',  t.kwh.toFixed(1) + ' kWh');
+  setText('ch-total', t.cost_total_sek.toFixed(2) + ' SEK');
   setText('ch-cost', t.cost_sek.toFixed(2) + ' SEK');
-  setText('ch-avg',  t.avg_ore != null ? Math.round(t.avg_ore) + ' öre/kWh' : '—');
+  setText('ch-avg',  t.avg_total_ore != null ? Math.round(t.avg_total_ore) + ' öre/kWh' : '—');
   setText('ch-time', t.charging_minutes ? fmtMin(t.charging_minutes) : '—');
+
+  // Savings compared with charging the same energy from 00:00
+  const vs = d.vs_midnight, savedEl = el('ch-saved');
+  if (vs) {
+    const sav = vs.saved_sek;
+    savedEl.textContent = (sav >= 0 ? '+' : '\u2212') + Math.abs(sav).toFixed(2) + ' SEK' +
+                          (vs.saved_pct != null ? ` (${Math.abs(vs.saved_pct).toFixed(0)}%)` : '');
+    savedEl.style.color = sav >= 0 ? 'var(--accent2)' : 'var(--danger)';
+    setText('ch-saved-sub', (sav >= 0 ? 'cheaper than' : 'more expensive than') +
+            ` midnight (would be ${vs.baseline_total_sek.toFixed(2)} SEK)`);
+  } else {
+    savedEl.textContent = '\u2014'; savedEl.style.color = '';
+    setText('ch-saved-sub', t.kwh > 0.2 ? 'needs the day\u2019s recorded prices' : '');
+  }
 
   const list = el('ch-sessions');
   list.innerHTML = '';
@@ -1390,8 +1946,8 @@ function renderChargeHistory(d) {
     left.textContent = `${s.start} \u2192 ${s.ongoing ? 'now' : s.end}  \u00b7  ${fmtMin(s.minutes)}`;
     const right = document.createElement('span');
     right.style.cssText = 'font-family:var(--mono);color:var(--muted)';
-    const bits = [`${s.kwh.toFixed(1)} kWh`, `${s.cost_sek.toFixed(2)} SEK`];
-    if (s.avg_ore != null) bits.push(`${Math.round(s.avg_ore)} öre`);
+    const bits = [`${s.kwh.toFixed(1)} kWh`, `${s.cost_total_sek.toFixed(2)} SEK total`];
+    if (s.avg_ore != null) bits.push(`spot ${Math.round(s.avg_ore)} öre`);
     if (s.battery_start != null && s.battery_end != null && Math.round(s.battery_start) !== Math.round(s.battery_end))
       bits.push(`${Math.round(s.battery_start)}% \u2192 ${Math.round(s.battery_end)}%`);
     right.textContent = bits.join('  \u00b7  ');
@@ -1399,10 +1955,40 @@ function renderChargeHistory(d) {
     list.appendChild(row);
   });
 
-  let note = 'Spot price only (no grid fees, tax or VAT). Energy measured by the Wall Connector.';
+  const pr = d.pricing || {};
+  let note = pr.incomplete
+    ? 'Total includes energy tax and VAT, but supplier markup and grid fee are not set (add "pricing" to config.json for an exact figure). '
+    : 'Total = (spot + markup + grid fee + energy tax) + VAT. ';
+  note += 'Excludes fixed monthly fees and any peak-power tariff. Midnight comparison: the same energy charged from 00:00 at the same average power, with the same day\u2019s spot prices. Energy measured by the Wall Connector.';
   if (d.recording_started_today && d.recording_started)
     note = `History recording began ${d.recording_started} \u2014 charging before that is not included. ` + note;
   setText('ch-note', note);
+
+  // Decision log (newest first)
+  const dl = el('ch-decisions');
+  dl.innerHTML = '';
+  const decs = (d.decisions || []).slice().reverse().slice(0, 80);
+  if (!decs.length) {
+    const none = document.createElement('div');
+    none.style.cssText = 'font-size:11px;color:var(--muted)';
+    none.textContent = 'Nothing recorded yet. An entry is added every 5 minutes while the car is plugged in.';
+    dl.appendChild(none);
+  }
+  decs.forEach(x => {
+    const row = document.createElement('div');
+    row.style.cssText = 'font-family:var(--mono);font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)';
+    const tag = x.decision === true ? 'CHARGE' : x.decision === false ? 'WAIT  ' : 'HOLD  ';
+    const col = x.decision === true ? 'var(--accent2)' : x.decision === false ? 'var(--accent)' : 'var(--muted)';
+    const t1 = document.createElement('span'); t1.textContent = x.time + '  ';
+    t1.style.color = 'var(--muted)';
+    const t2 = document.createElement('span'); t2.textContent = tag + '  '; t2.style.color = col;
+    const t3 = document.createElement('span');
+    const extra = [x.battery != null ? Math.round(x.battery) + '%' : null,
+                   x.price != null ? Math.round(x.price) + ' öre' : null].filter(Boolean).join(' \u00b7 ');
+    t3.textContent = x.reason + (extra ? '   [' + extra + ']' : '');
+    row.appendChild(t1); row.appendChild(t2); row.appendChild(t3);
+    dl.appendChild(row);
+  });
 
   drawChargeChart(d);
 }
@@ -1451,7 +2037,7 @@ function drawChargeChart(d) {
 
   // planned slots still ahead (blue markers along the top)
   if (d.is_today && typeof _chargePlanSlots !== 'undefined' && _chargePlanSlots.size) {
-    const today = new Date().toLocaleDateString('sv-SE');
+    const today = new Date().toLocaleDateString('sv-SE', {timeZone: PRICE_TZ});
     ctx.fillStyle = '#5b8fff';
     for (let i = 0; i < 96; i++) {
       const hh = String(Math.floor(i / 4)).padStart(2, '0'), mm = String((i % 4) * 15).padStart(2, '0');
@@ -1492,8 +2078,13 @@ function renderChargePlan(all) {
   box.style.display = '';
 
   const hasPlan = Array.isArray(st.plan) && st.plan.length > 0;
+  // Actual charging state comes live from the Wall Connector (the rule's status can be up to 5 min old)
+  const wcLive = window._lastDevices && window._lastDevices.tesla_charger;
+  const actual = wcLive && wcLive.online ? !!wcLive.charging : null;
   let label, bg, col;
-  if (st.decision === true)        { label = 'CHARGING NOW';  bg = 'rgba(47,214,160,0.15)'; col = 'var(--accent2)'; }
+  if (st.decision === true && actual === false) { label = 'START REQUESTED \u2014 NOT CHARGING YET'; bg = 'rgba(255,91,91,0.15)'; col = 'var(--danger)'; }
+  else if (st.decision === true)   { label = 'CHARGING NOW';  bg = 'rgba(47,214,160,0.15)'; col = 'var(--accent2)'; }
+  else if (actual === true)        { label = 'CHARGING (NOT IN PLAN)'; bg = 'rgba(240,165,0,0.15)'; col = 'var(--accent)'; }
   else if (st.decision === false && hasPlan) { label = 'WAITING FOR CHEAP SLOTS'; bg = 'rgba(240,165,0,0.15)'; col = 'var(--accent)'; }
   else if (st.decision === false)  { label = 'NOT CHARGING';  bg = 'rgba(255,255,255,0.06)'; col = 'var(--muted)'; }
   else                             { label = 'IDLE';          bg = 'rgba(255,255,255,0.06)'; col = 'var(--muted)'; }
@@ -1521,16 +2112,20 @@ function renderChargePlan(all) {
     const dl = new Date(st.deadline);
     parts.push('ready by ' + dl.toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}));
   }
+  if (st.waiting_saves_sek != null && st.decision === false) parts.push('waiting saves ' + st.waiting_saves_sek.toFixed(2) + ' SEK');
   if (st.data_reaches_deadline === false) parts.push('prices not yet published until deadline');
+  if (st.last_start_command_ts) parts.push('start command sent ' + new Date(st.last_start_command_ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}));
+  if (st.last_command_error) parts.push('last error: ' + st.last_command_error);
   if (st.ts) parts.push('updated ' + new Date(st.ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}));
   setText('plan-detail', parts.join('  \u00b7  '));
 
   // Planned slots for the price chart overlay
   _chargePlanSlots = new Set((st.plan_slots || []).map(iso => {
     const d = new Date(iso);
-    return d.toLocaleDateString('sv-SE') + ' ' + d.toLocaleTimeString('sv-SE', {hour: '2-digit', minute: '2-digit'});
+    return d.toLocaleDateString('sv-SE', {timeZone: PRICE_TZ}) + ' ' + d.toLocaleTimeString('sv-SE', {hour: '2-digit', minute: '2-digit', timeZone: PRICE_TZ});
   }));
   if (_priceSchedule.length) drawPriceChart(_priceSchedule, _priceAvg, _priceCurrentTime);
+  if (_tomorrowSchedule.length) drawTomorrowChart(_tomorrowSchedule, _tomorrowAvg);
 }
 
 async function loadChargePlan() {
@@ -1562,7 +2157,8 @@ function renderTeslaCar(d) {
                      : batt >= 30 ? 'var(--accent)'
                      : 'var(--danger)';
 
-  setText('tesla-range',        d.battery_range_km != null ? d.battery_range_km + ' km' : '');
+  setText('tesla-range',        (d.battery_range_km != null ? d.battery_range_km + ' km' : '') +
+                                (d.data_age_s > 300 ? '  \u00b7  data ' + Math.round(d.data_age_s / 60) + ' min old' : ''));
   setText('tesla-charge-state', state);
   setText('tesla-charge-limit', d.charge_limit_pct != null ? d.charge_limit_pct + '%' : '—');
 
@@ -1709,6 +2305,8 @@ function renderWeather(d) {
 // ── Price chart ──────────────────────────────────────────────────────────────
 // Price chart state — kept outside the function so mousemove can access it
 let _priceSchedule = [], _priceAvg = null, _priceCurrentTime = null;
+let _priceMaxHint = 0;               // highest price of today and tomorrow: both charts share one scale
+let _tomorrowSchedule = [], _tomorrowAvg = null;
 
 function drawPriceChart(schedule, avgOre, currentTime, hoverIdx = -1) {
   const canvas = document.getElementById('price-chart');
@@ -1733,7 +2331,7 @@ function drawPriceChart(schedule, avgOre, currentTime, hoverIdx = -1) {
   const BAR_H = H - LABEL_H;
   const values = schedule.map(s => s.ore);
   const minV = Math.min(...values, 0);
-  const maxV = Math.max(...values) * 1.08 || 1;
+  const maxV = Math.max(...values, _priceMaxHint) * 1.08 || 1;
   const toY = v => BAR_H - ((v - minV) / (maxV - minV)) * BAR_H;
   const barW = W / schedule.length;
 
@@ -1758,7 +2356,7 @@ function drawPriceChart(schedule, avgOre, currentTime, hoverIdx = -1) {
 
   // Planned Tesla charging slots: blue marker along the top of each planned bar slot
   if (_chargePlanSlots.size) {
-    const today = new Date().toLocaleDateString('sv-SE');
+    const today = new Date().toLocaleDateString('sv-SE', {timeZone: PRICE_TZ});
     ctx.fillStyle = '#5b8fff';
     schedule.forEach((slot, i) => {
       if (_chargePlanSlots.has(today + ' ' + slot.time)) {
@@ -1811,6 +2409,64 @@ function drawPriceChart(schedule, avgOre, currentTime, hoverIdx = -1) {
     }
   });
 }
+
+// Tomorrow's prices (same look as today's chart, same scale; blue markers = planned charging slots)
+function drawTomorrowChart(schedule, avgOre, hoverIdx = -1) {
+  const canvas = document.getElementById('price-chart-tomorrow');
+  if (!canvas || !schedule?.length) return;
+  _tomorrowSchedule = schedule; _tomorrowAvg = avgOre;
+
+  const LABEL_H = 14, dpr = window.devicePixelRatio || 1;
+  const W = canvas.offsetWidth, H = canvas.offsetHeight || 100;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+
+  const BAR_H = H - LABEL_H;
+  const values = schedule.map(s => s.ore);
+  const minV = Math.min(...values, 0);
+  const maxV = Math.max(...values, _priceMaxHint) * 1.08 || 1;
+  const toY = v => BAR_H - ((v - minV) / (maxV - minV)) * BAR_H;
+  const barW = W / schedule.length;
+
+  const tmr = new Date(Date.now() + 86400000).toLocaleDateString('sv-SE', {timeZone: PRICE_TZ});
+  schedule.forEach((slot, i) => {
+    const y = toY(slot.ore), ratio = (slot.ore - minV) / (maxV - minV);
+    ctx.fillStyle = i === hoverIdx ? 'rgba(255,255,255,1)'
+      : ratio < 0.33 ? 'rgba(47,214,160,0.75)' : ratio > 0.66 ? 'rgba(255,91,91,0.75)' : 'rgba(240,165,0,0.75)';
+    ctx.fillRect(i * barW + 0.5, y, Math.max(barW - 1, 1), BAR_H - y);
+    if (typeof _chargePlanSlots !== 'undefined' && _chargePlanSlots.has(`${tmr} ${slot.time}`)) {
+      ctx.fillStyle = '#5b8fff'; ctx.fillRect(i * barW + 0.5, 0, Math.max(barW - 1, 1), 4);
+    }
+  });
+  if (avgOre != null) {
+    ctx.beginPath(); ctx.moveTo(0, toY(avgOre)); ctx.lineTo(W, toY(avgOre));
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+  }
+  if (hoverIdx >= 0 && hoverIdx < schedule.length) {
+    const slot = schedule[hoverIdx], label = `${slot.time}  ${slot.ore.toFixed(1)} öre`, PAD = 5;
+    ctx.font = '10px DM Mono, monospace';
+    const tw = ctx.measureText(label).width;
+    const bx = Math.min(Math.max(hoverIdx * barW + barW / 2 - tw / 2 - PAD, 0), W - tw - PAD * 2);
+    const by = Math.max(toY(slot.ore) - 28, 2);
+    ctx.fillStyle = 'rgba(25,29,40,0.92)'; ctx.beginPath(); ctx.roundRect(bx, by, tw + PAD * 2, 18, 4); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.textAlign = 'left'; ctx.fillText(label, bx + PAD, by + 12);
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'center';
+  schedule.forEach((slot, i) => { if (slot.full_hour) ctx.fillText(slot.time.replace(':00', ''), i * barW + barW / 2, H - 2); });
+}
+
+(function() {
+  const canvas = document.getElementById('price-chart-tomorrow');
+  let last = -1;
+  canvas.addEventListener('mousemove', e => {
+    if (!_tomorrowSchedule.length) return;
+    const rect = canvas.getBoundingClientRect();
+    const idx = Math.floor((e.clientX - rect.left) / (rect.width / _tomorrowSchedule.length));
+    if (idx !== last) { last = idx; drawTomorrowChart(_tomorrowSchedule, _tomorrowAvg, idx); }
+  });
+  canvas.addEventListener('mouseleave', () => { last = -1; drawTomorrowChart(_tomorrowSchedule, _tomorrowAvg, -1); });
+})();
 
 // Wire up hover on price chart (once, at boot)
 (function() {
@@ -1865,10 +2521,26 @@ function renderPrice(d) {
   const priceEl = el('price-now');
   priceEl.style.color = ratio < 0.33 ? 'var(--accent2)' : ratio > 0.66 ? 'var(--danger)' : 'var(--accent)';
 
+  // Tomorrow (published ~13:00): own stats + chart on the same scale as today
+  const hasTomorrow = !!(d.schedule_tomorrow && d.schedule_tomorrow.length);
+  el('price-tomorrow').style.display = hasTomorrow ? '' : 'none';
+  el('price-tomorrow-note').style.display = hasTomorrow ? 'none' : '';
+  _priceMaxHint = Math.max(d.today_max_ore || 0, hasTomorrow ? (d.tomorrow_max_ore || 0) : 0);
+  if (hasTomorrow) {
+    setText('price-tomorrow-date', d.tomorrow_date || '');
+    setText('price-known-ahead', d.known_hours_ahead != null ? `prices known ${Math.round(d.known_hours_ahead)} h ahead` : '');
+    setText('price-t-min', Math.round(d.tomorrow_min_ore) + ' öre');
+    setText('price-t-avg', Math.round(d.tomorrow_avg_ore) + ' öre');
+    setText('price-t-max', Math.round(d.tomorrow_max_ore) + ' öre');
+    const ch = d.tomorrow_cheapest_hour;
+    setText('price-t-hour', ch ? `${ch.start}\u2013${ch.end} (${Math.round(ch.avg_ore)} öre)` : '—');
+    drawTomorrowChart(d.schedule_tomorrow, d.tomorrow_avg_ore);
+  }
+
   // Price chart — pass current period start time (HH:MM) to highlight the bar
   if (d.schedule_hourly?.length) {
     const currentTime = new Date(d.period_start)
-      .toLocaleTimeString('sv-SE', {hour:'2-digit', minute:'2-digit'});
+      .toLocaleTimeString('sv-SE', {hour:'2-digit', minute:'2-digit', timeZone: PRICE_TZ});
     drawPriceChart(d.schedule_hourly, d.today_avg_ore, currentTime);
   }
 }
@@ -2087,11 +2759,15 @@ async function poll() {
     const devices = data.devices || {};
     window._lastDevices = devices;
     renderLights(devices);
+    renderVacuums(devices);
+    renderLaundry(devices);
+    loadLaundryCosts(devices);
     renderRoomSensors(devices);
     if (devices.home_assistant) renderAppliances(devices.home_assistant);
     renderTeslaCar(devices.tesla_car);
     loadChargePlan();
     loadChargeHistory();
+    loadChargeCosts();
     renderTesla(devices.tesla_charger);
     if (devices.smart_meter)       renderPower(devices.smart_meter);
     if (devices.verisure)          renderVerisure(devices.verisure);

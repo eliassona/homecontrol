@@ -26,9 +26,12 @@ from devices.tesla_ha import TeslaCarHA
 from devices.bitcoin_market import BitcoinMarket
 from devices.shelly_bulb import ShellyBulb
 from devices.home_assistant import HomeAssistant
+from devices.roborock_ha import RoborockHA
+from devices.lg_thinq_ha import LgThinqHA
 from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
 import api.tesla_rules as tesla_rules_module
+from api.pricing import Pricing
 from api.notifier import ChargeNotifier, EmailSender
 from api.recorder import ChargeRecorder
 
@@ -66,6 +69,8 @@ DEVICE_CLASSES = {
     "bitcoin_market":       BitcoinMarket,
     "shelly_bulb":          ShellyBulb,
     "home_assistant":       HomeAssistant,
+    "roborock_ha":          RoborockHA,
+    "lg_thinq_ha":          LgThinqHA,
 }
 
 def build_device(device_cfg: dict):
@@ -106,17 +111,20 @@ async def startup():
 
     rules_cfg = cfg.get("automation", {}).get("rules", [])
     automator = Automator(registry, rules_cfg)
+    tesla_rules_module.PRICING = Pricing(cfg.get("pricing", {}))
     await automator.start()
 
     # Email notifications when Tesla charging starts/stops
-    notifier = ChargeNotifier(registry, lambda: automator, cfg.get("notifications", {}))
+    notifier = ChargeNotifier(registry, lambda: automator, cfg.get("notifications", {}), cfg.get("pricing", {}))
     await notifier.start()
 
     # Charging history (SQLite) for the dashboard
-    recorder = ChargeRecorder(registry, cfg.get("history", {}))
+    recorder = ChargeRecorder(registry, cfg.get("history", {}), cfg.get("pricing", {}))
     await recorder.start()
     if recorder.enabled:
         tesla_rules_module.KWH_PER_PCT_PROVIDER = recorder.learned_kwh_per_pct
+        recorder.get_rule_status = lambda: next(
+            (r.status() for r in automator._rules if getattr(r, "name", "") == "tesla_smart_charge_rule"), {})
 
     print(f"HomeControl running — {len(registry.list_devices())} device(s), "
           f"{len(rules_cfg)} rule(s)")
@@ -212,6 +220,30 @@ async def charging_history(date: str = None):
         return await recorder.query(date)
     except ValueError:
         raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+@app.get("/api/charging/costs")
+async def charging_costs(days: int = 60):
+    """Cost of charging the car per day / month / year (summaries are kept forever)."""
+    if not recorder or not recorder.enabled:
+        raise HTTPException(status_code=404, detail="Charging history is disabled")
+    return await recorder.costs_overview(max(1, min(days, 366)))
+
+@app.post("/api/charging/costs/rebuild")
+async def charging_costs_rebuild():
+    """Recompute the daily summaries from the raw samples that still exist (e.g. after changing 'pricing')."""
+    if not recorder or not recorder.enabled:
+        raise HTTPException(status_code=404, detail="Charging history is disabled")
+    return {"days_rewritten": await recorder.rebuild_daily()}
+
+@app.get("/api/appliances/{device_id}/costs")
+async def appliance_costs(device_id: str):
+    """Energy cost (today / yesterday / month / last month / last run) of an appliance that reports energy."""
+    dev = registry.get(device_id)
+    if not dev:
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
+    if not recorder or not recorder.enabled:
+        raise HTTPException(status_code=404, detail="Cost tracking needs the charging history recorder")
+    return await recorder.appliance_costs(device_id, dev.cached_snapshot())
 
 @app.post("/api/notifications/test")
 async def test_email():
