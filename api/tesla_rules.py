@@ -55,6 +55,16 @@ Config (config.json -> automation.rules[]):
   max_start_backoff_minutes  15     upper limit for that back-off, whatever the base is
   limit_tolerance_pct        1      treat battery within this of the target as "done"
                                     (the car stops a percent or so short of its limit)
+  comfort_pct                null   comfort floor (e.g. 60). By the deadline the battery only has to reach this.
+                                    Charging ABOVE it (up to the target / car limit) happens only when the planned
+                                    block is cheap: the extra energy must be at least min_saving_sek cheaper than
+                                    charging it at the average price of the window (only > 0 SEK once already
+                                    charging, so a running top-up is not cut off). null = old behaviour (always go to target).
+  start_gap_pct              0      WINTER ONLY (outside temp below winter_below_c): don't START a charge unless
+                                    the battery is at least this far below the target, and when charging only
+                                    because of the comfort floor, charge to comfort_pct + start_gap_pct so
+                                    sessions are never tiny. 0 = off. Suggested: 10
+  winter_below_c             8      outside temperature (°C) below which "winter" behaviour applies
   fallback_price_hys_ore     20
   timezone                   "Europe/Stockholm"
   interval_seconds           300
@@ -119,6 +129,11 @@ class TeslaSmartChargeRule(BaseRule):
         self.cold_full_c  = float(cfg.get("cold_full_below_c", 0))
         self.cold_none_c  = float(cfg.get("cold_none_above_c", 15))
         self.weather_id   = cfg.get("weather_device", "outside_weather")
+        cp = cfg.get("comfort_pct")
+        self.comfort_pct  = float(cp) if cp is not None else None
+        self.start_gap    = max(float(cfg.get("start_gap_pct", 0) or 0), 0.0)
+        self.winter_below_c = float(cfg.get("winter_below_c", 8))
+        self._session_below_comfort = False            # this charging session began below the comfort floor
         self._arrival_ts: Optional[float] = None       # when the car was plugged in
         self._last_charging_ts: Optional[float] = None
         self._was_plugged = False
@@ -223,6 +238,8 @@ class TeslaSmartChargeRule(BaseRule):
             self._arrival_ts = None
         if st["charging"]:
             self._last_charging_ts = now
+        else:
+            self._session_below_comfort = False
         self._was_plugged = st["plugged_in"]
 
     def _outside_temp(self, cs: dict):
@@ -302,6 +319,39 @@ class TeslaSmartChargeRule(BaseRule):
                     return cont
         return best
 
+    def _is_winter(self, temp) -> bool:
+        return temp is not None and temp < self.winter_below_c
+
+    def _topup_check(self, window: list, battery: float, comfort: float, target: float, kpp: float,
+                     slot_kwh: float, now, now_ts: float, charging: bool, ref_ts, pen_full: float) -> dict:
+        """
+        Is charging ABOVE the comfort floor worth it? Plans a block for the energy up to `target` and compares its
+        average total price with the average over the whole window. Saving = extra kWh above the floor x price gap.
+        Needs >= min_saving_sek to start; once charging, any saving > 0 keeps it going (hysteresis).
+        """
+        pr = PRICING or Pricing({})
+        energy_full = max((target - battery) * kpp, 0.01)
+        extra_kwh = max((target - max(battery, comfort)) * kpp, 0.0)
+        res = None
+        if self.plan_mode == "contiguous":
+            res = self._plan_cost_aware(window, energy_full, slot_kwh, now_ts, charging, ref_ts, pen_full)
+        if res:
+            pick = res["pick"]
+            blk_avg = pick["cost"] / pick["energy"] if pick["energy"] > 0 else None
+        else:
+            needed = max(1, math.ceil(energy_full / slot_kwh))
+            chosen = self._choose(window, needed, now, charging)
+            blk_avg = sum(pr.total_ore(x["ore"]) for x in chosen) / len(chosen) if chosen else None
+        win_avg = sum(pr.total_ore(x["ore"]) for x in window) / len(window)
+        if blk_avg is None:
+            return {"worth": False, "saving_sek": None}
+        saving = extra_kwh * (win_avg - blk_avg) / 100.0
+        threshold = 0.0 if charging else self.min_saving_sek
+        worth = saving > threshold if charging else saving >= threshold
+        return {"worth": worth, "saving_sek": round(saving, 2), "threshold_sek": threshold,
+                "block_avg_ore": round(blk_avg, 1), "window_avg_ore": round(win_avg, 1),
+                "extra_kwh": round(extra_kwh, 1)}
+
     # ── decision ─────────────────────────────────────────────────────────────
 
     def _decide(self, st: dict):
@@ -333,8 +383,17 @@ class TeslaSmartChargeRule(BaseRule):
                 return None, ("charge limit unknown — the 'charge_limit' entity of the tesla_car device is "
                               "missing/unavailable; holding (or set target_pct)"), src
             limit = 100
-        target = min(float(self.target_pct), float(limit)) if self.target_pct else float(limit)
-        base = {**src, "battery": battery, "target": target, "car_charge_limit": limit}
+        target = min(float(self.target_pct), float(limit)) if self.target_pct else float(limit)   # full target
+        temp = self._outside_temp(cs)
+        winter = self._is_winter(temp)
+        gap = self.start_gap if winter else 0.0
+        comfort = min(self.comfort_pct, target) if self.comfort_pct is not None else None
+        use_comfort = comfort is not None and comfort < target
+        base = {**src, "battery": battery, "target": target, "full_target": target, "car_charge_limit": limit,
+                "comfort_pct": comfort if use_comfort else None, "winter": winter,
+                "start_gap_pct": gap if gap else None}
+        if charging and battery < (comfort if use_comfort else target):
+            self._session_below_comfort = True
 
         if battery >= target - self.limit_tol:
             return False, f"battery {battery:.0f}% is at target {target:.0f}% (tolerance {self.limit_tol:g}%)", base
@@ -361,7 +420,8 @@ class TeslaSmartChargeRule(BaseRule):
 
         if self.max_price is not None and price_now > float(self.max_price):
             return False, f"price {price_now:.0f} öre > max {float(self.max_price):.0f}", base
-        if self.always_below is not None and price_now < float(self.always_below):
+        small_topup = (not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery
+        if self.always_below is not None and price_now < float(self.always_below) and not small_topup:
             return True, f"price {price_now:.0f} öre < always-charge {float(self.always_below):.0f}", base
 
         tz  = self._tz()
@@ -385,15 +445,44 @@ class TeslaSmartChargeRule(BaseRule):
         power = st["power_kw"] if (charging and st["power_kw"] > 1) else self.power_kw
         slot_kwh = power * 0.25
         kpp, kpp_src = self._kwh_per_pct()
-        energy_ref = (target - battery) * kpp                 # wall kWh for a fully cooled battery
         complete = max(s["end"] for s in window) >= deadline - timedelta(minutes=1)
 
         # warm battery: right after driving, or while already charging
-        temp = self._outside_temp(cs)
         pen_full = self.cold_pen * self._cold_factor(temp)
         ref_candidates = [t for t in (self._arrival_ts, self._last_charging_ts) if t]
         ref_ts = max(ref_candidates) if ref_candidates else None
         now_ts = time.time()
+
+        # ── how far do we charge? comfort floor vs. full target ──
+        eff = target
+        topup = None
+        if use_comfort:
+            topup = self._topup_check(window, battery, comfort, target, kpp, slot_kwh, now, now_ts,
+                                      charging, ref_ts, pen_full)
+            base["topup"] = topup
+            if topup["worth"]:
+                if (not charging) and battery >= comfort and (target - battery) < gap:
+                    return False, (f"top-up of only {target - battery:.0f}% (< {gap:g}% start gap, winter) — "
+                                   f"waiting"), {**base, "target": comfort}
+                eff = target
+            else:
+                # Winter: a comfort-triggered session runs a bit past the floor (comfort + gap) so it is never tiny,
+                # but only when the price is not worse than the window average (otherwise just reach the floor).
+                cheap_enough = (topup.get("saving_sek") or 0) > 0
+                eff = min(target, comfort + gap) if (gap and cheap_enough and
+                                                     (battery < comfort or (charging and self._session_below_comfort))) \
+                    else comfort
+                if battery >= eff - self.limit_tol:
+                    sv = topup.get("saving_sek")
+                    return False, (f"battery {battery:.0f}% is above the comfort floor {comfort:.0f}% and topping "
+                                   f"up is not cheap enough"
+                                   + (f" (would save {sv:.2f} SEK < {self.min_saving_sek:g})" if sv is not None else "")
+                                   ), {**base, "target": eff}
+        elif (not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery:
+            return False, (f"battery {battery:.0f}% is only {target - battery:.0f}% below target — winter start gap "
+                           f"{gap:g}%, waiting"), base
+        base["target"] = eff
+        energy_ref = (eff - battery) * kpp                    # wall kWh for a fully cooled battery
         frac_now = 1.0 if ref_ts is None else min(max((now_ts - ref_ts) / 3600.0 / self.cooldown_h, 0.0), 1.0)
         energy_now = energy_ref * (1 + pen_full * frac_now) / (1 + pen_full)
 
