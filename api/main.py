@@ -34,6 +34,7 @@ import api.tesla_rules as tesla_rules_module
 from api.pricing import Pricing
 from api.notifier import ChargeNotifier, EmailSender
 from api.recorder import ChargeRecorder
+from api.house_cost import HouseCostRecorder
 
 # Register the smart charging rule with the automator
 RULE_CLASSES["tesla_smart_charge_rule"] = TeslaSmartChargeRule
@@ -97,10 +98,11 @@ registry  = DeviceRegistry()
 automator = None
 notifier  = None
 recorder  = None
+house_recorder = None
 
 @app.on_event("startup")
 async def startup():
-    global automator, notifier, recorder
+    global automator, notifier, recorder, house_recorder
 
     for device_id, device_cfg in cfg.get("devices", {}).items():
         device = build_device(device_cfg)
@@ -126,6 +128,10 @@ async def startup():
         recorder.get_rule_status = lambda: next(
             (r.status() for r in automator._rules if getattr(r, "name", "") == "tesla_smart_charge_rule"), {})
 
+    # Whole-house electricity cost (smart meter counters x spot price), same SQLite file
+    house_recorder = HouseCostRecorder(registry, cfg.get("history", {}), cfg.get("pricing", {}))
+    await house_recorder.start()
+
     print(f"HomeControl running — {len(registry.list_devices())} device(s), "
           f"{len(rules_cfg)} rule(s)")
 
@@ -140,6 +146,8 @@ async def shutdown():
         await notifier.stop()
     if recorder:
         await recorder.stop()
+    if house_recorder:
+        await house_recorder.stop()
     if automator:
         await automator.stop()
     await registry.stop_all()
@@ -234,6 +242,20 @@ async def charging_costs_rebuild():
     if not recorder or not recorder.enabled:
         raise HTTPException(status_code=404, detail="Charging history is disabled")
     return {"days_rewritten": await recorder.rebuild_daily()}
+
+@app.get("/api/power/costs")
+async def power_costs(days: int = 60):
+    """Cost of the whole house's electricity (smart meter) per hour today / day / month / year."""
+    if not house_recorder or not house_recorder.enabled:
+        raise HTTPException(status_code=404, detail="House cost history is disabled")
+    return await house_recorder.overview(max(1, min(days, 366)))
+
+@app.post("/api/power/costs/rebuild")
+async def power_costs_rebuild():
+    """Recompute the house daily summaries from the raw 15-min slots (e.g. after changing 'pricing')."""
+    if not house_recorder or not house_recorder.enabled:
+        raise HTTPException(status_code=404, detail="House cost history is disabled")
+    return {"days_rewritten": await house_recorder.rebuild_daily()}
 
 @app.get("/api/appliances/{device_id}/costs")
 async def appliance_costs(device_id: str):

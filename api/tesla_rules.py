@@ -64,6 +64,9 @@ Config (config.json -> automation.rules[]):
                                     the battery is at least this far below the target, and when charging only
                                     because of the comfort floor, charge to comfort_pct + start_gap_pct so
                                     sessions are never tiny. 0 = off. Suggested: 10
+  cheap_override_pct         25     winter start gap does not apply while the current price is among the cheapest
+                                    this % of today's 15-min slots (so a small top-up still happens in the
+                                    cheap hours). 0 = off.
   winter_below_c             8      outside temperature (°C) below which "winter" behaviour applies
   fallback_price_hys_ore     20
   timezone                   "Europe/Stockholm"
@@ -133,6 +136,7 @@ class TeslaSmartChargeRule(BaseRule):
         self.comfort_pct  = float(cp) if cp is not None else None
         self.start_gap    = max(float(cfg.get("start_gap_pct", 0) or 0), 0.0)
         self.winter_below_c = float(cfg.get("winter_below_c", 8))
+        self.cheap_pct    = float(cfg.get("cheap_override_pct", 25))
         self._session_below_comfort = False            # this charging session began below the comfort floor
         self._arrival_ts: Optional[float] = None       # when the car was plugged in
         self._last_charging_ts: Optional[float] = None
@@ -420,7 +424,15 @@ class TeslaSmartChargeRule(BaseRule):
 
         if self.max_price is not None and price_now > float(self.max_price):
             return False, f"price {price_now:.0f} öre > max {float(self.max_price):.0f}", base
-        small_topup = (not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery
+        cheap_now = False
+        if gap > 0 and self.cheap_pct > 0 and hasattr(price_dev, "get_slots"):
+            today = datetime.now(self._tz()).date()
+            day = [x["ore"] for x in price_dev.get_slots() if x["start"].astimezone(self._tz()).date() == today]
+            if day:
+                cheap_now = sum(1 for o in day if o < price_now) / len(day) < self.cheap_pct / 100.0
+        base["cheap_now"] = cheap_now
+        small_topup = ((not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery
+                       and not cheap_now)
         if self.always_below is not None and price_now < float(self.always_below) and not small_topup:
             return True, f"price {price_now:.0f} öre < always-charge {float(self.always_below):.0f}", base
 
@@ -461,7 +473,7 @@ class TeslaSmartChargeRule(BaseRule):
                                       charging, ref_ts, pen_full)
             base["topup"] = topup
             if topup["worth"]:
-                if (not charging) and battery >= comfort and (target - battery) < gap:
+                if (not charging) and battery >= comfort and (target - battery) < gap and not cheap_now:
                     return False, (f"top-up of only {target - battery:.0f}% (< {gap:g}% start gap, winter) — "
                                    f"waiting"), {**base, "target": comfort}
                 eff = target
@@ -478,7 +490,8 @@ class TeslaSmartChargeRule(BaseRule):
                                    f"up is not cheap enough"
                                    + (f" (would save {sv:.2f} SEK < {self.min_saving_sek:g})" if sv is not None else "")
                                    ), {**base, "target": eff}
-        elif (not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery:
+        elif (not charging) and gap > 0 and (target - battery) < gap and battery >= self.min_battery \
+                and not cheap_now:
             return False, (f"battery {battery:.0f}% is only {target - battery:.0f}% below target — winter start gap "
                            f"{gap:g}%, waiting"), base
         base["target"] = eff

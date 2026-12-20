@@ -236,6 +236,21 @@
           WiFi: <span id="power-rssi">—</span>
         </div>
       </div>
+
+      <!-- House electricity cost over time (smart meter, daily summaries kept forever) -->
+      <div id="house-cost-section" style="display:none;margin-top:18px">
+        <div class="miner-panel">
+          <div class="miner-header">
+            <h2>Cost of electricity &middot; whole house</h2>
+            <span class="badge" id="hc-since" style="background:rgba(255,255,255,0.06);color:var(--muted)">&mdash;</span>
+          </div>
+          <div class="miner-stats" id="hc-totals"></div>
+          <div id="hc-tabs" style="display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 10px"></div>
+          <canvas id="hc-chart" style="width:100%;height:140px;display:block"></canvas>
+          <div id="hc-table" style="margin-top:12px"></div>
+          <div class="pool-bar" id="hc-note" style="margin-top:12px;padding-top:12px">&mdash;</div>
+        </div>
+      </div>
     </div>
 
     <!-- Tesla car -->
@@ -2769,6 +2784,7 @@ async function poll() {
     loadChargePlan();
     loadChargeHistory();
     loadChargeCosts();
+    loadHouseCosts();
     renderTesla(devices.tesla_charger);
     if (devices.smart_meter)       renderPower(devices.smart_meter);
     if (devices.verisure)          renderVerisure(devices.verisure);
@@ -3132,6 +3148,150 @@ el('phase-modal').addEventListener('click', e => {
 });
 
 window.addEventListener('resize', drawSparkline);
+
+// ── House electricity cost over time (smart meter) ───────────────────────────
+let _hcData = null, _hcView = 'days', _hcLastLoad = 0, _hcPoints = [];
+
+async function loadHouseCosts(force) {
+  if (!force && Date.now() - _hcLastLoad < 60000) return;
+  _hcLastLoad = Date.now();
+  try {
+    const res = await fetch(`${API}/api/power/costs?days=60`);
+    if (!res.ok) { el('house-cost-section').style.display = 'none'; return; }
+    _hcData = await res.json();
+    renderHouseCosts();
+  } catch (e) { /* optional card */ }
+}
+
+function hcBuildPoints() {
+  const d = _hcData; if (!d) return [];
+  const mk = (x, label, title) => ({label, title, cost: x.cost_total_sek, kwh: x.kwh, exp: x.export_kwh || 0,
+    avg: x.avg_total_ore != null ? x.avg_total_ore : (x.kwh > 0.01 ? x.cost_total_sek * 100 / x.kwh : null), has: x.kwh > 0.001});
+  const empty = (label, title) => ({label, title, cost: 0, kwh: 0, exp: 0, avg: null, has: false});
+  const today = new Date(d.today + 'T12:00:00');
+  const pts = [];
+  if (_hcView === 'today') {
+    d.hourly.forEach((x, h) => {
+      const hh = String(h).padStart(2, '0');
+      pts.push(x.kwh > 0.001 ? mk({cost_total_sek: x.cost_sek, kwh: x.kwh}, hh, `${hh}:00`) : empty(hh, `${hh}:00`));
+    });
+  } else if (_hcView === 'days') {
+    const by = Object.fromEntries(d.daily.map(x => [x.date, x]));
+    for (let i = 29; i >= 0; i--) {
+      const t = new Date(today); t.setDate(t.getDate() - i);
+      const key = t.toLocaleDateString('sv-SE'), title = `${t.getDate()} ${MONTHS[t.getMonth()]}`;
+      pts.push(by[key] ? mk(by[key], String(t.getDate()), title) : empty(String(t.getDate()), title));
+    }
+  } else if (_hcView === 'months') {
+    const by = Object.fromEntries(d.monthly.map(x => [x.month, x]));
+    for (let i = 11; i >= 0; i--) {
+      const t = new Date(today.getFullYear(), today.getMonth() - i, 1, 12);
+      const key = t.toLocaleDateString('sv-SE').slice(0, 7), title = `${MONTHS[t.getMonth()]} ${t.getFullYear()}`;
+      pts.push(by[key] ? mk(by[key], MONTHS[t.getMonth()], title) : empty(MONTHS[t.getMonth()], title));
+    }
+  } else {
+    const by = Object.fromEntries(d.yearly.map(x => [x.year, x]));
+    const first = d.yearly.length ? parseInt(d.yearly[0].year, 10) : today.getFullYear();
+    for (let y = first; y <= today.getFullYear(); y++)
+      pts.push(by[String(y)] ? mk(by[String(y)], String(y), String(y)) : empty(String(y), String(y)));
+  }
+  return pts;
+}
+
+function drawHouseChart(hover) {
+  const canvas = el('hc-chart');
+  if (!canvas || !_hcPoints.length) return;
+  const W = canvas.offsetWidth;
+  if (!W) return;                                  // hidden (collapsed section): redrawn when it becomes visible
+  const dpr = window.devicePixelRatio || 1, H = canvas.offsetHeight || 140, LABEL_H = 16;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const ctx = canvas.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+  const BAR_H = H - LABEL_H - 6;
+  const maxV = Math.max(..._hcPoints.map(p => p.cost), 0.01) * 1.12;
+  const n = _hcPoints.length, slot = W / n, bw = Math.max(Math.min(slot - 3, 46), 2);
+  const every = n > 20 ? (n > 24 ? 5 : 3) : 1;
+  _hcPoints.forEach((p, i) => {
+    const x = i * slot + (slot - bw) / 2, h = p.cost > 0 ? Math.max((p.cost / maxV) * BAR_H, 2) : 0;
+    if (h > 0) { ctx.fillStyle = i === hover ? '#ffffff' : 'rgba(240,165,0,0.8)'; ctx.fillRect(x, 6 + BAR_H - h, bw, h); }
+    else { ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fillRect(x, 6 + BAR_H - 2, bw, 2); }
+    if (i % every === 0 || i === n - 1) {
+      ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'center';
+      ctx.fillText(p.label, x + bw / 2, H - 3);
+    }
+  });
+  ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.font = '9px DM Mono, monospace'; ctx.textAlign = 'left';
+  ctx.fillText(fSek(maxV / 1.12), 2, 11);
+  if (hover >= 0 && hover < n) {
+    const p = _hcPoints[hover];
+    const label = p.has ? `${p.title}: ${fSek(p.cost)} \u00b7 ${p.kwh.toFixed(1)} kWh${p.avg != null ? ' \u00b7 ' + Math.round(p.avg) + ' \u00f6re/kWh' : ''}` : `${p.title}: no data`;
+    ctx.font = '10px DM Mono, monospace';
+    const tw = ctx.measureText(label).width, PAD = 6;
+    const bx = Math.min(Math.max(hover * slot + slot / 2 - tw / 2 - PAD, 0), W - tw - PAD * 2);
+    ctx.fillStyle = 'rgba(25,29,40,0.95)'; ctx.beginPath(); ctx.roundRect(bx, 16, tw + PAD * 2, 20, 4); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.textAlign = 'left'; ctx.fillText(label, bx + PAD, 30);
+  }
+}
+
+function renderHouseCosts() {
+  const d = _hcData; if (!d) return;
+  el('house-cost-section').style.display = '';
+  setText('hc-since', d.since ? 'since ' + d.since : 'no data yet');
+
+  const box = el('hc-totals'); box.innerHTML = '';
+  [['Today', d.totals.today], ['This month', d.totals.this_month], ['Last month', d.totals.last_month],
+   ['This year', d.totals.this_year], ['All time', d.totals.all_time]].forEach(([label, t]) => {
+    const s = vacStat(label, t.days ? fSek(t.cost_total_sek) : '\u2014');
+    if (t.days) s.appendChild(vacMk('div', 'font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:2px',
+      `${t.kwh.toFixed(1)} kWh` + (t.avg_total_ore != null ? ` \u00b7 ${Math.round(t.avg_total_ore)} \u00f6re/kWh` : '')));
+    box.appendChild(s);
+  });
+
+  const tabs = el('hc-tabs'); tabs.innerHTML = '';
+  [['today', 'Today (hourly)'], ['days', 'Last 30 days'], ['months', 'Last 12 months'], ['years', 'Years']].forEach(([key, text]) => {
+    const b = vacMk('button', `font-family:var(--mono);font-size:11px;padding:5px 12px;border-radius:20px;cursor:pointer;` +
+      `border:1px solid var(--border2);background:${_hcView === key ? 'rgba(240,165,0,0.15)' : 'transparent'};` +
+      `color:${_hcView === key ? 'var(--accent)' : 'var(--muted)'}`, text);
+    b.type = 'button';
+    b.onclick = () => { _hcView = key; renderHouseCosts(); };
+    tabs.appendChild(b);
+  });
+
+  _hcPoints = hcBuildPoints();
+  drawHouseChart(-1);
+
+  const tbl = el('hc-table'); tbl.innerHTML = '';
+  if (_hcView !== 'today') {
+    const withData = _hcPoints.filter(p => p.has).reverse().slice(0, _hcView === 'days' ? 10 : 12);
+    if (!withData.length) tbl.appendChild(vacMk('div', 'font-size:12px;color:var(--muted)', 'No consumption recorded in this period yet.'));
+    withData.forEach(p => {
+      const row = vacMk('div', 'display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:7px 0;' +
+        'border-bottom:1px solid var(--border);font-size:12px');
+      row.appendChild(vacMk('span', 'font-family:var(--mono)', p.title));
+      row.appendChild(vacMk('span', 'font-family:var(--mono);color:var(--muted)',
+        [fSek(p.cost), p.kwh.toFixed(1) + ' kWh', p.avg != null ? Math.round(p.avg) + ' \u00f6re/kWh' : null,
+         p.exp > 0.05 ? p.exp.toFixed(1) + ' kWh exported' : null].filter(Boolean).join('  \u00b7  ')));
+      tbl.appendChild(row);
+    });
+  }
+
+  let note = 'Cost = (spot + markup + grid fee + energy tax) + VAT on the energy taken from the grid, from the meter\u2019s energy counters. Excludes fixed monthly fees and any peak-power tariff. ';
+  if (d.pricing && d.pricing.incomplete) note += 'Supplier markup and grid fee are not set (see "pricing" in config.json), so this is a lower bound. ';
+  const at = d.totals.all_time;
+  if (at.export_kwh > 0.05) note += `Exported ${at.export_kwh.toFixed(1)} kWh, worth about ${at.export_sek.toFixed(2)} SEK at spot price (not deducted above).`;
+  setText('hc-note', note);
+}
+
+(function() {
+  const c = document.getElementById('hc-chart');
+  c.addEventListener('mousemove', e => {
+    if (!_hcPoints.length) return;
+    const r = c.getBoundingClientRect();
+    drawHouseChart(Math.min(Math.max(Math.floor((e.clientX - r.left) / (r.width / _hcPoints.length)), 0), _hcPoints.length - 1));
+  });
+  c.addEventListener('mouseleave', () => drawHouseChart(-1));
+  // the card lives in a collapsible section: draw again when it becomes visible / changes size
+  if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
+})();
 </script>
 <script src="/static/ui-compact.js?v=3"></script>
 </body>
