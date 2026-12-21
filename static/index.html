@@ -168,7 +168,7 @@
   .rule-state.pause  { background: rgba(255,91,91,0.15);  color: var(--danger); }
   .rule-state.hold   { background: rgba(255,255,255,0.06); color: var(--muted); }
 </style>
-<link rel="stylesheet" href="/static/ui-compact.css?v=3">
+<link rel="stylesheet" href="/static/ui-compact.css?v=4">
 </head>
 <body>
 <div class="app">
@@ -728,6 +728,12 @@
     <div id="laundry-section" style="display:none">
       <div class="section-label">Laundry</div>
       <div id="laundry-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
+    </div>
+
+    <!-- Cameras (Reolink hub via Home Assistant) -->
+    <div id="cameras-section" style="display:none">
+      <div class="section-label">Cameras</div>
+      <div id="cameras-grid" style="display:grid;gap:14px"></div>
     </div>
 
     <!-- Coming soon -->
@@ -2777,6 +2783,7 @@ async function poll() {
     renderLights(devices);
     renderVacuums(devices);
     renderLaundry(devices);
+    renderCameras(devices);
     loadLaundryCosts(devices);
     renderRoomSensors(devices);
     if (devices.home_assistant) renderAppliances(devices.home_assistant);
@@ -3149,6 +3156,260 @@ el('phase-modal').addEventListener('click', e => {
 
 window.addEventListener('resize', drawSparkline);
 
+
+// ── Cameras (Reolink hub via Home Assistant) ─────────────────────────────────
+// Snapshots are only fetched on request (each one wakes a battery camera), on a new detection, or every
+// snapshot_refresh_s seconds if configured. The picture is kept as a blob so re-rendering costs nothing.
+const _camSnap = {};      // "device:camera" -> {url, ts, loading, error, full}
+const _camActive = {};    // "device:camera" -> had active detections at the last render
+const _camPending = {};   // entity_id -> {on, until}
+
+function camBatteryColor(p) { return p == null ? 'var(--muted)' : p >= 50 ? 'var(--accent2)' : p >= 20 ? 'var(--accent)' : 'var(--danger)'; }
+function camAgo(iso) {
+  if (!iso) return null;
+  const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + ' min ago';
+  if (m < 1440) return Math.floor(m / 60) + ' h ' + (m % 60) + ' min ago';
+  return vacWhen(iso);
+}
+
+async function camLoadSnapshot(devId, camId, full) {
+  const key = devId + ':' + camId;
+  const st = _camSnap[key] = _camSnap[key] || {};
+  if (st.loading) return;
+  st.loading = true; st.error = null;
+  if (window._lastDevices) renderCameras(window._lastDevices);
+  try {
+    const res = await fetch(`${API}/api/cameras/${devId}/${camId}/snapshot?size=${full ? 'full' : 'thumb'}&t=${Date.now()}`, {cache: 'no-store'});
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || ('HTTP ' + res.status));
+    const url = URL.createObjectURL(await res.blob());
+    if (full) { st.full = url; showCamModal(url, st.name || camId, st.ts); }
+    else { if (st.url) URL.revokeObjectURL(st.url); st.url = url; st.ts = new Date().toISOString(); }
+  } catch (e) { st.error = String(e.message || e); }
+  st.loading = false;
+  if (window._lastDevices) renderCameras(window._lastDevices);
+}
+
+function showCamModal(url, title) {
+  let m = el('cam-modal');
+  if (!m) {
+    m = vacMk('div', 'position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.85);display:flex;align-items:center;justify-content:center;padding:20px;cursor:zoom-out');
+    m.id = 'cam-modal';
+    m.addEventListener('click', () => m.remove());
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') { const x = el('cam-modal'); if (x) x.remove(); } });
+    document.body.appendChild(m);
+  }
+  m.innerHTML = '';
+  const img = document.createElement('img');
+  img.src = url; img.alt = title; img.style.cssText = 'max-width:100%;max-height:100%;border-radius:10px';
+  m.appendChild(img);
+}
+
+async function camToggle(devId, entityId, on, box) {
+  _camPending[entityId] = {on, until: Date.now() + 30000};
+  if (box) box.disabled = true;
+  try {
+    const res = await fetch(`${API}/api/devices/${devId}/command`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({command: 'set_entity', params: {entity_id: entityId, on}})});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+  } catch (e) { delete _camPending[entityId]; if (box) box.checked = !on; console.error(e); }
+  finally { if (box) box.disabled = false; if (window._lastDevices) renderCameras(window._lastDevices); }
+}
+
+function camToggleEl(devId, t, online) {
+  const pend = _camPending[t.entity_id];
+  const on = pend && Date.now() < pend.until ? pend.on : t.on;
+  const wrap = vacMk('label', 'display:flex;align-items:center;gap:6px');
+  wrap.title = t.label;
+  wrap.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', t.label));
+  const sw = vacMk('label'); sw.className = 'toggle'; sw.style.margin = '0';
+  const inp = document.createElement('input'); inp.type = 'checkbox'; inp.checked = !!on; inp.disabled = !online || t.on == null;
+  inp.addEventListener('change', () => camToggle(devId, t.entity_id, inp.checked, inp));
+  sw.appendChild(inp); sw.appendChild(vacMk('span')); sw.lastChild.className = 'toggle-slider';
+  wrap.appendChild(sw);
+  return wrap;
+}
+
+function camDetails(list, id, open, title) {
+  const det = vacMk('details', 'margin-top:12px');
+  det.dataset.vid = id; if (open.has(id)) det.open = true;
+  det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', title));
+  const box = vacMk('div', 'max-height:220px;overflow:auto;margin-top:8px');
+  box.dataset.sv = id;
+  list.forEach(x => {
+    const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+    r.title = x.entity_id;
+    r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+    r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+    box.appendChild(r);
+  });
+  det.appendChild(box);
+  return det;
+}
+
+function camUpdateBadge(u) {
+  if (!u || !u.available) return null;
+  return vacMk('span', 'font-family:var(--mono);font-size:10px;padding:2px 8px;border-radius:20px;background:rgba(240,165,0,0.15);color:var(--accent)',
+    'UPDATE' + (u.latest ? ' ' + u.latest : ''));
+}
+
+function cameraCard(devId, c, refreshS, open) {
+  const key = devId + ':' + c.id;
+  const sn = _camSnap[key] = _camSnap[key] || {};
+  sn.name = c.name;
+  const card = vacMk('div', 'background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px;min-width:0');
+  const head = vacMk('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px');
+  const title = vacMk('div', 'font-size:14px;font-weight:600', c.name);
+  head.appendChild(title);
+  const right = vacMk('div', 'display:flex;gap:6px;align-items:center');
+  const ub = camUpdateBadge(c.update); if (ub) right.appendChild(ub);
+  const badge = vacMk('span', null);
+  badge.className = 'badge';
+  let label, col, bg;
+  if (!c.online) { label = 'OFFLINE'; col = 'var(--danger)'; bg = 'rgba(255,91,91,0.15)'; }
+  else if (c.active.length) { label = c.active.join(' \u00b7 ').toUpperCase(); col = 'var(--danger)'; bg = 'rgba(255,91,91,0.15)'; }
+  else if (c.sleeping) { label = 'SLEEPING'; col = 'var(--muted)'; bg = 'rgba(255,255,255,0.06)'; }
+  else { label = 'IDLE'; col = 'var(--accent2)'; bg = 'rgba(47,214,160,0.15)'; }
+  badge.textContent = label; badge.style.cssText = `background:${bg};color:${col}`;
+  right.appendChild(badge); head.appendChild(right); card.appendChild(head);
+
+  // picture
+  const box = vacMk('div', 'position:relative;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center');
+  if (sn.url) {
+    const img = document.createElement('img');
+    img.src = sn.url; img.alt = c.name; img.style.cssText = 'width:100%;height:100%;object-fit:cover;cursor:zoom-in';
+    img.title = 'Click for the full-size picture';
+    img.addEventListener('click', () => sn.full ? showCamModal(sn.full, c.name) : camLoadSnapshot(devId, c.id, true));
+    box.appendChild(img);
+    box.appendChild(vacMk('div', 'position:absolute;left:8px;bottom:6px;font-family:var(--mono);font-size:10px;color:#fff;text-shadow:0 0 4px #000',
+      'snapshot ' + new Date(sn.ts).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'})));
+  } else {
+    box.appendChild(vacMk('div', 'font-size:12px;color:var(--muted);text-align:center;padding:0 12px',
+      sn.loading ? 'Waking the camera\u2026' : c.has_snapshot ? 'No snapshot yet' : 'No camera entity found'));
+  }
+  card.appendChild(box);
+  const bar = vacMk('div', 'display:flex;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap');
+  if (c.has_snapshot) {
+    const b = vacMk('button', 'font-family:var(--mono);font-size:11px;padding:4px 12px;border-radius:20px;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--text)',
+      sn.loading ? '\u2026' : sn.url ? 'Refresh' : 'Take snapshot');
+    b.type = 'button'; b.disabled = !c.online || sn.loading;
+    b.addEventListener('click', () => camLoadSnapshot(devId, c.id, false));
+    bar.appendChild(b);
+    bar.appendChild(vacMk('span', 'font-size:10px;color:var(--muted)', 'wakes the camera (uses battery)'));
+  }
+  if (sn.error) bar.appendChild(vacMk('span', 'font-size:11px;color:var(--danger)', '\u26a0 ' + sn.error));
+  card.appendChild(bar);
+
+  // stats
+  const grid = vacMk('div'); grid.className = 'miner-stats'; grid.style.marginTop = '12px';
+  const add = (l, v, color) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, color)); };
+  if (c.battery_pct != null) add('Battery', Math.round(c.battery_pct) + '%' + (c.battery_state ? ' \u00b7 ' + c.battery_state : ''), camBatteryColor(c.battery_pct));
+  if (c.wifi) add('Wi-Fi', c.wifi.value + (c.wifi.unit ? ' ' + c.wifi.unit : ''));
+  if (c.battery_temp_c != null) add('Battery temp', c.battery_temp_c + '\u00b0C');
+  const ev = Object.entries(c.events_24h || {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(' \u00b7 ');
+  add('Events (24 h)', ev || (c.detection_types.length ? 'none' : null));
+  add('Last event', c.last_event ? `${c.last_event.label} \u00b7 ${camAgo(c.last_event.at)}` : null);
+  add('Firmware', c.firmware);
+  add('Location', c.area);
+  card.appendChild(grid);
+
+  // toggles
+  const feat = (c.toggles || []).filter(t => t.featured);
+  if (feat.length) {
+    const row = vacMk('div', 'display:flex;flex-wrap:wrap;gap:14px;margin-top:12px;align-items:center');
+    feat.forEach(t => row.appendChild(camToggleEl(devId, t, c.online)));
+    card.appendChild(row);
+  }
+  const rest = (c.toggles || []).filter(t => !t.featured);
+  if (rest.length) {
+    const det = vacMk('details', 'margin-top:10px');
+    det.dataset.vid = key + ':settings'; if (open.has(key + ':settings')) det.open = true;
+    det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', `Settings (${rest.length})`));
+    const row = vacMk('div', 'display:flex;flex-wrap:wrap;gap:14px;margin-top:8px');
+    rest.forEach(t => row.appendChild(camToggleEl(devId, t, c.online)));
+    det.appendChild(row); card.appendChild(det);
+  }
+  if ((c.discovered || []).length) card.appendChild(camDetails(c.discovered, key + ':all', open, `All values from Home Assistant (${c.discovered.length})`));
+
+  // automatic snapshots: on a new detection, or periodically if configured (only while the section is visible)
+  const nowActive = c.active.length > 0, was = _camActive[key];
+  _camActive[key] = nowActive;
+  const visible = el('cameras-section').offsetParent !== null && el('cameras-grid').offsetWidth > 0;
+  if (visible && c.online && c.has_snapshot && !sn.loading && !sn.error) {
+    const age = sn.ts ? (Date.now() - new Date(sn.ts).getTime()) / 1000 : Infinity;
+    if ((nowActive && was === false) || (nowActive && !sn.url) || (refreshS > 0 && age > refreshS && !sn.error)) {
+      setTimeout(() => camLoadSnapshot(devId, c.id, false), 0);
+    }
+  }
+  return card;
+}
+
+let _camSig = '';
+function renderCameras(devices) {
+  const section = el('cameras-section'), grid = el('cameras-grid');
+  const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'camera_hub').map(([id, d]) => ({id, ...d}));
+  if (!items.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+
+  // Skip the rebuild when nothing changed (the poll runs every few seconds; rebuilding resets scroll positions)
+  const snapState = Object.entries(_camSnap).map(([k, v]) => [k, v.url || '', v.loading ? 1 : 0, v.error || '', v.full ? 1 : 0]);
+  const pend = Object.entries(_camPending).filter(([, p]) => Date.now() < p.until).map(([k, p]) => [k, p.on]);
+  const sig = JSON.stringify([items.map(({timestamp, ...r}) => r), snapState, pend, grid.offsetWidth > 0,
+    Math.floor(Date.now() / 60000), items.some(d => d.snapshot_refresh_s > 0) ? Math.floor(Date.now() / 10000) : 0]);
+  if (sig === _camSig && grid.children.length) return;
+  _camSig = sig;
+
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  const sv = {};
+  grid.querySelectorAll('[data-sv]').forEach(n => { sv[n.dataset.sv] = n.scrollTop; });
+  const mainEl = document.querySelector('main'), mainTop = mainEl ? mainEl.scrollTop : 0;
+  grid.innerHTML = '';
+  items.forEach(d => {
+    const panel = vacMk('div'); panel.className = 'miner-panel';
+    const head = vacMk('div'); head.className = 'miner-header';
+    head.appendChild(vacMk('h2', null, (d.hub && d.hub.name) || d.name || 'Cameras'));
+    const ok = d.online && (!d.hub || d.hub.online);
+    const b = vacMk('span', ok ? 'background:rgba(47,214,160,0.15);color:var(--accent2)' : 'background:rgba(255,91,91,0.15);color:var(--danger)',
+      ok ? (d.cameras || []).length + ' CAMERA' + ((d.cameras || []).length === 1 ? '' : 'S') : 'OFFLINE');
+    b.className = 'badge'; head.appendChild(b);
+    const ub = d.hub && camUpdateBadge(d.hub.update); if (ub) head.appendChild(ub);
+    panel.appendChild(head);
+
+    if (!d.online) {
+      panel.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', d.error || 'Home Assistant unreachable'));
+      grid.appendChild(panel); return;
+    }
+    if (d.hub) {
+      const hs = vacMk('div'); hs.className = 'miner-stats'; hs.style.marginBottom = '14px';
+      const add = (l, v) => { if (v != null && v !== '') hs.appendChild(vacStat(l, v)); };
+      (d.hub.storage || []).forEach(x => {
+        const pct = x.unit === '%';
+        const s = vacStat(x.label || 'Storage', pct ? Math.round(x.value) + '% used' : x.value + (x.unit ? ' ' + x.unit : ''),
+          pct && x.value >= 90 ? 'var(--danger)' : pct && x.value >= 75 ? 'var(--accent)' : null);
+        hs.appendChild(s);
+      });
+      if (d.hub.wifi) add('Hub Wi-Fi', d.hub.wifi.value + (d.hub.wifi.unit ? ' ' + d.hub.wifi.unit : ''));
+      add('Model', d.hub.model); add('Firmware', d.hub.firmware); add('Location', d.hub.area);
+      panel.appendChild(hs);
+      const hf = (d.hub.toggles || []);
+      if (hf.length) {
+        const row = vacMk('div', 'display:flex;flex-wrap:wrap;gap:14px;margin-bottom:14px');
+        hf.forEach(t => row.appendChild(camToggleEl(d.id, t, d.hub.online)));
+        panel.appendChild(row);
+      }
+    }
+    const cg = vacMk('div', 'display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px');
+    (d.cameras || []).forEach(c => cg.appendChild(cameraCard(d.id, c, d.snapshot_refresh_s || 0, open)));
+    if (!(d.cameras || []).length) cg.appendChild(vacMk('div', 'font-size:12px;color:var(--muted)', 'No cameras found in the Reolink integration.'));
+    panel.appendChild(cg);
+    if (d.hub && (d.hub.discovered || []).length) panel.appendChild(camDetails(d.hub.discovered, d.id + ':hub', open, `Hub: all values from Home Assistant (${d.hub.discovered.length})`));
+    grid.appendChild(panel);
+  });
+  grid.querySelectorAll('[data-sv]').forEach(n => { if (sv[n.dataset.sv]) n.scrollTop = sv[n.dataset.sv]; });
+  if (mainEl) mainEl.scrollTop = mainTop;
+}
+
 // ── House electricity cost over time (smart meter) ───────────────────────────
 let _hcData = null, _hcView = 'days', _hcLastLoad = 0, _hcPoints = [];
 
@@ -3293,6 +3554,6 @@ function renderHouseCosts() {
   if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
 })();
 </script>
-<script src="/static/ui-compact.js?v=3"></script>
+<script src="/static/ui-compact.js?v=4"></script>
 </body>
 </html>

@@ -24,10 +24,10 @@
 
   // id, title, order on the page (most important first)
   const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['sec-weather', 'Outside', 6],
-    ['verisure-section', 'Alarm', 7], ['laundry-section', 'Laundry', 8], ['appliances-section', 'Kitchen', 9],
-    ['vacuum-section', 'Robot vacuum', 10], ['lights-section', 'Lights', 11], ['room-sensors-section', 'Rooms', 12],
-    ['sec-automation', 'Automation', 13], ['sec-miner', 'Miner', 14], ['markets-section', 'Bitcoin', 15]];
-  const GLANCE = ['sec-power', 'sec-price', 'sec-weather', 'sec-tesla', 'verisure-section', 'sec-miner'];
+    ['verisure-section', 'Alarm', 7], ['cameras-section', 'Cameras', 8], ['laundry-section', 'Laundry', 9], ['appliances-section', 'Kitchen', 10],
+    ['vacuum-section', 'Robot vacuum', 11], ['lights-section', 'Lights', 12], ['room-sensors-section', 'Rooms', 13],
+    ['sec-automation', 'Automation', 14], ['sec-miner', 'Miner', 15], ['markets-section', 'Bitcoin', 16]];
+  const GLANCE = ['sec-power', 'sec-price', 'sec-weather', 'sec-tesla', 'verisure-section', 'cameras-section', 'sec-miner'];
 
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('hc_open') || '{}'); } catch (e) {}
@@ -41,6 +41,8 @@
     t(() => { if (_tomorrowSchedule.length) drawTomorrowChart(_tomorrowSchedule, _tomorrowAvg); });
     t(() => { if (_chHistory) drawChargeChart(_chHistory); });
     t(() => { if (_ccData) renderChargeCosts(); });
+    t(() => { if (_hcData) drawHouseChart(-1); });
+    t(() => { if (window._lastDevices) renderCameras(window._lastDevices); });
   }
   function setOpen(s, open, skip) {
     s.classList.toggle('open', open);
@@ -142,6 +144,8 @@
     if (m && m.online) {
       const n = m.net_power_w || 0;
       M['sec-power'] = {v: fk(n), sub: n < 0 ? 'exporting to grid' : 'from grid', t: n < 0 ? 'good' : ''};
+      if (typeof _hcData !== 'undefined' && _hcData && _hcData.totals && _hcData.totals.today.days)
+        M['sec-power'].sub += ' · ' + _hcData.totals.today.kwh.toFixed(1) + ' kWh / ' + _hcData.totals.today.cost_total_sek.toFixed(0) + ' SEK today';
     }
     const p = d.electricity_price;
     if (p && p.online) {
@@ -174,6 +178,25 @@
     if (v && v.online) {
       const lbl = {ARMED_AWAY: 'Armed away', ARMED_HOME: 'Armed home', DISARMED: 'Disarmed'}[v.alarm_state] || v.alarm_state;
       M['verisure-section'] = {v: lbl, sub: v.open_doors > 0 ? v.open_doors + ' open' : 'all closed', t: v.open_doors > 0 ? 'bad' : 'good'};
+    }
+    const hubs = vals(d, x => x.device_type === 'camera_hub');
+    if (hubs.length) {
+      const hub = hubs[0], cams = hub.cameras || [];
+      if (!hub.online) M['cameras-section'] = {v: 'Offline', sub: '', t: 'bad'};
+      else {
+        const act = cams.filter(x => x.active && x.active.length), off = cams.filter(x => !x.online);
+        const bats = cams.map(x => x.battery_pct).filter(x => x != null);
+        const lastEv = cams.map(x => x.last_event).filter(Boolean).sort((a, b) => b.at < a.at ? -1 : 1)[0];
+        const subs = [];
+        if (act.length) subs.push(act.map(x => x.name).join(', '));
+        else if (lastEv) { const mins = Math.round((Date.now() - new Date(lastEv.at).getTime()) / 60000);
+          subs.push('last: ' + lastEv.label.toLowerCase() + ' ' + (mins < 60 ? mins + ' min ago' : Math.floor(mins / 60) + ' h ago')); }
+        if (bats.length) subs.push('battery ≥ ' + Math.round(Math.min(...bats)) + '%');
+        M['cameras-section'] = {
+          v: act.length ? act.flatMap(x => x.active).filter((x, i, a) => a.indexOf(x) === i).join(' · ') : off.length ? off.length + ' offline' : 'Quiet',
+          sub: subs.join(' · ') || cams.length + ' cameras',
+          t: act.length ? 'bad' : off.length || (bats.length && Math.min(...bats) < 20) ? 'warn' : 'good'};
+      }
     }
     const rooms = vals(d, x => x.device_type === 'room_sensor' && x.temperature != null);
     if (rooms.length) M['room-sensors-section'] = {v: (rooms.reduce((a, x) => a + x.temperature, 0) / rooms.length).toFixed(1) + '°C',

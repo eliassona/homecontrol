@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from datetime import datetime
 
 from devices.registry import DeviceRegistry
@@ -28,6 +28,7 @@ from devices.shelly_bulb import ShellyBulb
 from devices.home_assistant import HomeAssistant
 from devices.roborock_ha import RoborockHA
 from devices.lg_thinq_ha import LgThinqHA
+from devices.reolink_ha import ReolinkHA
 from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
 import api.tesla_rules as tesla_rules_module
@@ -72,6 +73,7 @@ DEVICE_CLASSES = {
     "home_assistant":       HomeAssistant,
     "roborock_ha":          RoborockHA,
     "lg_thinq_ha":          LgThinqHA,
+    "reolink_ha":           ReolinkHA,
 }
 
 def build_device(device_cfg: dict):
@@ -171,6 +173,20 @@ async def get_device(device_id: str):
     if not device:
         raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
     return await device.snapshot()
+
+@app.get("/api/cameras/{device_id}/{camera_id}/snapshot")
+async def camera_snapshot(device_id: str, camera_id: str, size: str = "thumb"):
+    """Current picture of a camera, fetched through Home Assistant (keeps the HA token away from the browser)."""
+    dev = registry.get(device_id)
+    if not dev or not hasattr(dev, "get_image"):
+        raise HTTPException(status_code=404, detail=f"Device '{device_id}' has no cameras")
+    try:
+        data, ctype = await dev.get_image(camera_id, size == "full")
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return Response(content=data, media_type=ctype, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/devices/{device_id}/command")
 async def send_command(device_id: str, payload: dict):
