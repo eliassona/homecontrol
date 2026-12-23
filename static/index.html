@@ -3310,7 +3310,6 @@ function cameraCard(devId, c, refreshS, open) {
   const ev = Object.entries(c.events_24h || {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(' \u00b7 ');
   add('Events (24 h)', ev || (c.detection_types.length ? 'none' : null));
   add('Last event', c.last_event ? `${c.last_event.label} \u00b7 ${camAgo(c.last_event.at)}` : null);
-  add('Firmware', c.firmware);
   add('Location', c.area);
   card.appendChild(grid);
 
@@ -3390,7 +3389,7 @@ function renderCameras(devices) {
         hs.appendChild(s);
       });
       if (d.hub.wifi) add('Hub Wi-Fi', d.hub.wifi.value + (d.hub.wifi.unit ? ' ' + d.hub.wifi.unit : ''));
-      add('Model', d.hub.model); add('Firmware', d.hub.firmware); add('Location', d.hub.area);
+      add('Model', d.hub.model); add('Location', d.hub.area);
       panel.appendChild(hs);
       const hf = (d.hub.toggles || []);
       if (hf.length) {
