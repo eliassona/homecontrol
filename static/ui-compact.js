@@ -23,11 +23,11 @@
   const soon = $('sec-soon'); if (soon) soon.remove();
 
   // id, title, order on the page (most important first)
-  const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['sec-weather', 'Outside', 6],
+  const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['heatpump-section', 'Heating', 4], ['sec-weather', 'Outside', 6],
     ['verisure-section', 'Alarm', 7], ['cameras-section', 'Cameras', 8], ['laundry-section', 'Laundry', 9], ['appliances-section', 'Kitchen', 10],
     ['vacuum-section', 'Robot vacuum', 11], ['lights-section', 'Lights', 12], ['room-sensors-section', 'Rooms', 13],
     ['sec-automation', 'Automation', 14], ['sec-miner', 'Miner', 15], ['markets-section', 'Bitcoin', 16]];
-  const GLANCE = ['sec-power', 'sec-price', 'sec-weather', 'sec-tesla', 'verisure-section', 'cameras-section', 'sec-miner'];
+  const GLANCE = ['sec-power', 'sec-price', 'sec-weather', 'sec-tesla', 'heatpump-section', 'verisure-section', 'cameras-section', 'sec-miner'];
 
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('hc_open') || '{}'); } catch (e) {}
@@ -179,6 +179,18 @@
       const lbl = {ARMED_AWAY: 'Armed away', ARMED_HOME: 'Armed home', DISARMED: 'Disarmed'}[v.alarm_state] || v.alarm_state;
       M['verisure-section'] = {v: lbl, sub: v.open_doors > 0 ? v.open_doors + ' open' : 'all closed', t: v.open_doors > 0 ? 'bad' : 'good'};
     }
+    const hps = vals(d, x => x.device_type === 'heatpump');
+    if (hps.length) {
+      const h = hps[0], a = (window._autoStatus || {})['heatpump_' + h.id] || {};
+      if (!h.online || !h.available) M['heatpump-section'] = {v: 'Offline', sub: '', t: 'bad'};
+      else {
+        const subs = [];
+        if (h.target_temp_c != null) subs.push('set ' + h.target_temp_c + '°C' + (a.enabled && a.offset ? ' (' + (a.offset > 0 ? '+' : '') + a.offset + ' price)' : ''));
+        if (a.state === 'hold') subs.push('manual hold');
+        M['heatpump-section'] = {v: h.current_temp_c != null ? h.current_temp_c.toFixed(1) + '°C' : '—', sub: subs.join(' · '),
+          t: h.hvac_action === 'heating' ? 'warn' : a.state === 'hold' ? 'warn' : ''};
+      }
+    }
     const hubs = vals(d, x => x.device_type === 'camera_hub');
     if (hubs.length) {
       const hub = hubs[0], cams = hub.cameras || [];
@@ -198,6 +210,8 @@
           t: act.length ? 'bad' : off.length || (bats.length && Math.min(...bats) < 20) ? 'warn' : 'good'};
       }
     }
+    if (hubs.some(h => h.panic && h.panic.active))
+      M['cameras-section'] = {v: 'ALARM ON', sub: 'siren + lights on · PIN needed to stop', t: 'bad'};
     const rooms = vals(d, x => x.device_type === 'room_sensor' && x.temperature != null);
     if (rooms.length) M['room-sensors-section'] = {v: (rooms.reduce((a, x) => a + x.temperature, 0) / rooms.length).toFixed(1) + '°C',
       sub: rooms.length + ' sensor' + (rooms.length > 1 ? 's' : '') + ' (avg)'};

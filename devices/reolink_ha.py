@@ -32,9 +32,23 @@ config.json:
 
 command() supports:
   set_entity   params: {entity_id, on: bool}   (only switches/lights that belong to this hub or its cameras)
+  panic        siren (volume 100 %) + floodlight (brightness 100 %) on ALL cameras, sent at the same moment
+  panic_off    params: {pin}  siren off; floodlights go back to what they were before "panic"
+               (off, unless they were already on)
+
+While the alarm is active ("panic" was sent and not yet cleared) EVERY change from the dashboard
+(panic_off, set_entity) needs the PIN, so nobody can switch the siren / lights / recording off there.
+The alarm state is stored in panic_state.json (project root) and survives a restart.
+
+Optional config for it:
+  "panic_pin": "1234"          PIN needed to stop the alarm. Without it nothing is locked (a warning is logged).
+                               5 wrong PINs in 5 minutes lock the PIN check for 60 seconds.
+  "panic_duration_s": 60       how long the siren sounds (default: the camera's own default)
 """
 
 import asyncio
+import hmac
+import json
 import logging
 import re
 import time
@@ -42,6 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 from devices.registry import BaseDevice
@@ -101,7 +116,8 @@ class ReolinkHA(BaseDevice):
     device_type = "camera_hub"
 
     def __init__(self, host: str, token: str, name: str = "Reolink", hub_name: Optional[str] = None,
-                 names: Optional[dict] = None, snapshot_refresh_s: int = 0, poll_interval: int = 20, **_extra):
+                 names: Optional[dict] = None, snapshot_refresh_s: int = 0, poll_interval: int = 20,
+                 panic_duration_s: Optional[int] = None, panic_pin=None, **_extra):
         super().__init__()
         self.host = host.rstrip("/")
         if not self.host.startswith("http"):
@@ -111,6 +127,19 @@ class ReolinkHA(BaseDevice):
         self.hub_name = hub_name
         self.names = {str(k).lower(): v for k, v in (names or {}).items()}
         self.snapshot_refresh_s = int(snapshot_refresh_s or 0)
+        self.panic_duration_s = int(panic_duration_s) if panic_duration_s else None
+        self._sirens: list = []                   # siren entities of the cameras
+        self._panic_lights: list = []             # floodlights of the cameras
+        self._light_on: dict = {}                 # entity_id -> on (last poll)
+        self._panic_lights_off: Optional[list] = None   # lights that were off before 'panic'
+        self.panic_pin = str(panic_pin) if panic_pin not in (None, "") else None
+        self._panic_active = False
+        self._pin_fails: list = []
+        self._lock_until = 0.0
+        self._state_path = Path(__file__).parent.parent / "panic_state.json"
+        self._load_panic_state()
+        if not self.panic_pin:
+            log.warning("Reolink '%s': no 'panic_pin' configured — the alarm can be stopped without a PIN", name)
         self.poll_interval = poll_interval
         self._struct: Optional[dict] = None       # {'hub': dev|None, 'cams': [dev,...]}
         self._struct_ts = 0.0
@@ -118,6 +147,43 @@ class ReolinkHA(BaseDevice):
         self._controllable: set = set()
         self._hist: dict = {}                     # entity_id -> [(datetime, state)]
         self._hist_ts = 0.0
+
+    # ── alarm state (persistent) and PIN ─────────────────────────────────────
+
+    def _load_panic_state(self):
+        try:
+            d = json.loads(self._state_path.read_text()).get(self.display_name, {})
+            self._panic_active = bool(d.get("active"))
+            self._panic_lights_off = d.get("lights_off")
+        except Exception:
+            pass
+
+    def _save_panic_state(self):
+        try:
+            try:
+                data = json.loads(self._state_path.read_text())
+            except Exception:
+                data = {}
+            data[self.display_name] = {"active": self._panic_active, "lights_off": self._panic_lights_off}
+            self._state_path.write_text(json.dumps(data, indent=2))
+        except Exception as e:
+            log.warning("could not save panic state: %s", e)
+
+    def _check_pin(self, pin):
+        """Raises PermissionError unless the PIN is right (no PIN configured = no check)."""
+        if not self.panic_pin:
+            return
+        now = time.time()
+        if now < self._lock_until:
+            raise PermissionError(f"Too many wrong PINs \u2014 try again in {int(self._lock_until - now) + 1} s")
+        if pin is not None and hmac.compare_digest(str(pin).encode(), self.panic_pin.encode()):
+            self._pin_fails = []
+            return
+        self._pin_fails = [t for t in self._pin_fails if now - t < 300] + [now]
+        if len(self._pin_fails) >= 5:
+            self._lock_until, self._pin_fails = now + 60, []
+            log.warning("5 wrong PINs — PIN check locked for 60 s")
+        raise PermissionError("Wrong PIN")
 
     # ── Home Assistant access ────────────────────────────────────────────────
 
@@ -175,7 +241,7 @@ class ReolinkHA(BaseDevice):
 
     def _read_device(self, dev: dict, by_id: dict) -> dict:
         slug = _slug(dev["name"])
-        out = {"detections": [], "toggles": [], "cam_entities": [], "wifi": None, "storage": [], "update": None,
+        out = {"detections": [], "toggles": [], "cam_entities": [], "sirens": [], "panic_lights": [], "wifi": None, "storage": [], "update": None,
                "battery_pct": None, "battery_state": None, "battery_temp": None, "sleeping": None}
         discovered = []
         any_ok = False
@@ -217,7 +283,11 @@ class ReolinkHA(BaseDevice):
                 elif "storage" in rest or "hdd" in rest or "sd_" in rest:
                     out["storage"].append({"label": label, "value": v if v is not None else state,
                                            "unit": a.get("unit_of_measurement") or ""})
+            elif dom == "siren":
+                out["sirens"].append({"entity_id": eid, "on": state == "on"})
             elif dom in ("switch", "light"):
+                if dom == "light" and not _tok(rest, "led") and "status" not in rest:
+                    out["panic_lights"].append(eid)      # floodlight / spotlight, not the status LED
                 featured = dom == "light" or (_tok(rest, "record") and "audio" not in rest) \
                     or "privacy" in rest or "push_notifications" in rest
                 out["toggles"].append({"entity_id": eid, "label": label, "domain": dom,
@@ -299,6 +369,7 @@ class ReolinkHA(BaseDevice):
 
         now = datetime.now(timezone.utc)
         cameras, cam_map, controllable, used = [], {}, set(), set()
+        sirens, plights, light_on = [], [], {}
         for dev, r in cams_read:
             cid = _slug(dev["name"]) or dev["id"][:8]
             while cid in used:
@@ -309,6 +380,9 @@ class ReolinkHA(BaseDevice):
             if thumb:
                 cam_map[cid] = {"thumb": thumb, "full": full or thumb}
             controllable |= {t["entity_id"] for t in r["toggles"]}
+            sirens += [x["entity_id"] for x in r["sirens"]]
+            plights += r["panic_lights"]
+            light_on.update({t["entity_id"]: t["on"] for t in r["toggles"] if t["domain"] == "light"})
 
             events, last = {}, None
             for d in r["detections"]:
@@ -340,6 +414,7 @@ class ReolinkHA(BaseDevice):
             })
         self._cams = cam_map
         self._controllable = controllable
+        self._sirens, self._panic_lights, self._light_on = sirens, plights, light_on
 
         hub = None
         if struct["hub"]:
@@ -353,7 +428,9 @@ class ReolinkHA(BaseDevice):
                    "toggles": r["toggles"], "discovered": r["discovered"][:100]}
 
         return {"name": self.display_name, "hub": hub, "cameras": cameras,
-                "snapshot_refresh_s": self.snapshot_refresh_s}
+                "snapshot_refresh_s": self.snapshot_refresh_s,
+                "panic": {"sirens": len(sirens), "lights": len(plights), "active": self._panic_active,
+                          "pin_required": bool(self.panic_pin)}}
 
     # ── picture + commands ───────────────────────────────────────────────────
 
@@ -375,9 +452,54 @@ class ReolinkHA(BaseDevice):
         eid = ent["full"] if full else ent["thumb"]
         return await asyncio.get_event_loop().run_in_executor(None, self._fetch_image, eid)
 
+    async def _panic(self, on: bool, pin=None) -> dict:
+        """Siren + floodlight on every camera, all calls fired at the same moment."""
+        if on:
+            if not self._sirens and not self._panic_lights:
+                raise LookupError("No siren or floodlight entities found on the cameras (are they enabled in Home Assistant?)")
+        else:
+            self._check_pin(pin)                      # stopping the alarm / restoring the lights needs the PIN
+        calls = []
+        if on:
+            if not self._panic_active or self._panic_lights_off is None:
+                self._panic_lights_off = [e for e in self._panic_lights if not self._light_on.get(e)]
+            for e in self._sirens:
+                data = {"entity_id": e, "volume_level": 1.0}
+                if self.panic_duration_s:
+                    data["duration"] = self.panic_duration_s
+                calls.append(("siren", "turn_on", data))
+            for e in self._panic_lights:
+                calls.append(("light", "turn_on", {"entity_id": e, "brightness_pct": 100}))
+        else:
+            for e in self._sirens:
+                calls.append(("siren", "turn_off", {"entity_id": e}))
+            lights = self._panic_lights if self._panic_lights_off is None else self._panic_lights_off
+            for e in lights:
+                calls.append(("light", "turn_off", {"entity_id": e}))
+        loop = asyncio.get_event_loop()
+        results = await asyncio.gather(
+            *[loop.run_in_executor(None, _ha_request, self.host, self.token, f"/api/services/{d}/{svc}", "POST", data)
+              for d, svc, data in calls], return_exceptions=True)
+        errors = [str(r) for r in results if isinstance(r, Exception)]
+        log.warning("PANIC %s: %d call(s), %d error(s)", "ON" if on else "OFF", len(calls), len(errors))
+        if calls and len(errors) == len(calls):
+            raise ConnectionError("; ".join(errors))
+        self._panic_active = on
+        if not on:
+            self._panic_lights_off = None
+        self._save_panic_state()
+        self._last_snapshot.setdefault("panic", {})["active"] = on      # visible on the dashboard immediately
+        return {"ok": True, "sent": len(calls) - len(errors), "errors": errors}
+
     async def command(self, cmd: str, params: dict) -> dict:
         params = params or {}
+        if cmd == "panic":
+            return await self._panic(True)
+        if cmd == "panic_off":
+            return await self._panic(False, params.get("pin"))
         if cmd == "set_entity":
+            if self._panic_active:
+                self._check_pin(params.get("pin"))    # dashboard is locked while the alarm is active
             eid = params.get("entity_id")
             if eid not in self._controllable:
                 raise ValueError(f"'{eid}' is not a switch/light of this Reolink hub")

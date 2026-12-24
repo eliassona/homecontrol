@@ -167,13 +167,25 @@
   .rule-state.run    { background: rgba(47,214,160,0.15); color: var(--accent2); }
   .rule-state.pause  { background: rgba(255,91,91,0.15);  color: var(--danger); }
   .rule-state.hold   { background: rgba(255,255,255,0.06); color: var(--muted); }
+  /* ── Distress button ── */
+  .panic-btn {
+    font-family: var(--sans); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: #fff;
+    background: #d92b2b; border: 1px solid #ff6b6b; border-radius: 20px; padding: 6px 16px; cursor: pointer;
+    white-space: nowrap;
+  }
+  .panic-btn:hover { background: #ef3636; }
+  .panic-btn:disabled { opacity: .6; cursor: wait; }
+  .panic-btn[hidden] { display: none; }
+  .panic-btn.active { background: #ff1f1f; animation: panicpulse 1s infinite; }
+  @keyframes panicpulse { 0% { box-shadow: 0 0 0 0 rgba(255,60,60,.75); } 100% { box-shadow: 0 0 0 12px rgba(255,60,60,0); } }
 </style>
-<link rel="stylesheet" href="/static/ui-compact.css?v=4">
+<link rel="stylesheet" href="/static/ui-compact.css?v=6">
 </head>
 <body>
 <div class="app">
   <header>
     <h1>Home<span>Control</span></h1>
+    <button type="button" id="panic-btn" class="panic-btn" hidden>🚨 DISTRESS</button>
     <div id="last-updated">—</div>
     <div id="status-dot" class="status-dot"></div>
   </header>
@@ -728,6 +740,12 @@
     <div id="laundry-section" style="display:none">
       <div class="section-label">Laundry</div>
       <div id="laundry-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
+    </div>
+
+    <!-- Heat pump (Mitsubishi MELCloud via Home Assistant) with price-controlled set point -->
+    <div id="heatpump-section" style="display:none">
+      <div class="section-label">Heating</div>
+      <div id="heatpump-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
     </div>
 
     <!-- Cameras (Reolink hub via Home Assistant) -->
@@ -2153,7 +2171,10 @@ function renderChargePlan(all) {
 async function loadChargePlan() {
   try {
     const res = await fetch(`${API}/api/automation/status`);
-    renderChargePlan(await res.json());
+    const all = await res.json();
+    window._autoStatus = all;
+    renderChargePlan(all);
+    if (window._lastDevices) renderHeatPumps(window._lastDevices);
   } catch (e) { /* plan card is optional */ }
 }
 
@@ -2784,6 +2805,7 @@ async function poll() {
     renderVacuums(devices);
     renderLaundry(devices);
     renderCameras(devices);
+    renderHeatPumps(devices);
     loadLaundryCosts(devices);
     renderRoomSensors(devices);
     if (devices.home_assistant) renderAppliances(devices.home_assistant);
@@ -3157,9 +3179,208 @@ el('phase-modal').addEventListener('click', e => {
 window.addEventListener('resize', drawSparkline);
 
 
+// ── Heat pump (Mitsubishi via Home Assistant) with price-controlled set point ─
+const _hpPending = {};   // device id -> {v, timer}: comfort temperature being adjusted (sent after a short pause)
+let _hpSig = '';
+
+async function hpControl(devId, body) {
+  const rule = 'heatpump_' + devId;
+  try {
+    const res = await fetch(`${API}/api/automation/${rule}/control`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+    window._autoStatus = Object.assign(window._autoStatus || {}, {[rule]: data.status});
+  } catch (e) { alert('Heat pump: ' + (e.message || e)); }
+  _hpSig = '';
+  if (window._lastDevices) renderHeatPumps(window._lastDevices);
+}
+
+async function hpCommand(devId, command, params) {
+  const r = await camCommand(devId, command, params);
+  if (r.error) alert('Heat pump: ' + r.error);
+  _hpSig = '';
+  setTimeout(poll, 1500);
+}
+
+function hpNudge(devId, delta, current, auto) {
+  const p = _hpPending[devId] || {v: current};
+  p.v = Math.min(35, Math.max(5, Math.round((p.v + delta) * 2) / 2));
+  clearTimeout(p.timer);
+  p.timer = setTimeout(async () => { const v = p.v; delete _hpPending[devId]; await hpControl(devId, {base: v}); }, 1500);
+  _hpPending[devId] = p;
+  const lbl = el('hp-base-' + devId); if (lbl) lbl.textContent = p.v.toFixed(1);
+}
+
+function hpToggleEl(label, on, disabled, handler) {
+  const wrap = vacMk('label', 'display:flex;align-items:center;gap:6px');
+  wrap.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', label));
+  const sw = vacMk('label'); sw.className = 'toggle'; sw.style.margin = '0';
+  const inp = document.createElement('input'); inp.type = 'checkbox'; inp.checked = !!on; inp.disabled = !!disabled;
+  inp.addEventListener('change', () => handler(inp.checked, inp));
+  sw.appendChild(inp); const sl = vacMk('span'); sl.className = 'toggle-slider'; sw.appendChild(sl);
+  wrap.appendChild(sw);
+  return wrap;
+}
+
+// Bars for every 15-minute slot: green up = set point raised (cheap), red down = lowered (expensive)
+function hpPlanStrip(a) {
+  const plan = a.plan || [];
+  const wrap = vacMk('div', 'margin-top:14px');
+  wrap.appendChild(vacMk('div', 'font-size:10px;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin-bottom:6px', 'Set point adjustment by price'));
+  if (!plan.length) { wrap.appendChild(vacMk('div', 'font-size:12px;color:var(--muted)', 'No price schedule yet.')); return wrap; }
+  const maxO = Math.max(a.max_up || 1, a.max_down || 1, 0.5), nowS = Date.now() / 1000;
+  const bars = vacMk('div', 'display:flex;gap:1px;height:56px;align-items:stretch;position:relative');
+  const dayOf = t => new Date(t * 1000).toLocaleDateString('sv-SE', {timeZone: PRICE_TZ});
+  plan.forEach((x, i) => {
+    const col = vacMk('div', 'flex:1;min-width:1px;position:relative' + (i && dayOf(x.s) !== dayOf(plan[i - 1].s) ? ';margin-left:4px' : ''));
+    const cur = x.s <= nowS && nowS < x.s + 900;
+    if (cur) col.style.background = 'rgba(255,255,255,0.14)';
+    const h = Math.max(Math.abs(x.o) / maxO * 50, x.o === 0 ? 0 : 6);
+    const bar = vacMk('div', `position:absolute;left:0;right:0;height:${h}%;background:${x.o > 0 ? 'rgba(47,214,160,0.8)' : 'rgba(255,91,91,0.8)'};` +
+      (x.o > 0 ? 'bottom:50%' : 'top:50%'));
+    col.appendChild(bar);
+    col.title = new Date(x.s * 1000).toLocaleTimeString('sv-SE', {hour: '2-digit', minute: '2-digit', timeZone: PRICE_TZ}) + '  ' + (x.o > 0 ? '+' : '') + x.o + ' \u00b0C';
+    bars.appendChild(col);
+  });
+  bars.appendChild(vacMk('div', 'position:absolute;left:0;right:0;top:50%;height:1px;background:rgba(255,255,255,0.2);pointer-events:none'));
+  wrap.appendChild(bars);
+  const axis = vacMk('div', 'display:flex;justify-content:space-between;font-family:var(--mono);font-size:9px;color:var(--muted);margin-top:3px');
+  const hm = t => new Date(t * 1000).toLocaleTimeString('sv-SE', {hour: '2-digit', minute: '2-digit', timeZone: PRICE_TZ});
+  axis.appendChild(vacMk('span', null, hm(plan[0].s)));
+  axis.appendChild(vacMk('span', null, 'up = warmer when cheap \u00b7 down = cooler when expensive'));
+  axis.appendChild(vacMk('span', null, hm(plan[plan.length - 1].s + 900)));
+  wrap.appendChild(axis);
+  return wrap;
+}
+
+function heatPumpCard(d, a) {
+  a = a || {};
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, d.name || 'Heat pump'));
+  const mode = String(d.hvac_mode || '').toLowerCase();
+  let label, col, bg;
+  if (!d.online || !d.available) { label = 'OFFLINE'; col = 'var(--danger)'; bg = 'rgba(255,91,91,0.15)'; }
+  else if (d.standby && d.standby.on) { label = 'STANDBY'; col = 'var(--muted)'; bg = 'rgba(255,255,255,0.06)'; }
+  else if (mode === 'off') { label = 'OFF'; col = 'var(--muted)'; bg = 'rgba(255,255,255,0.06)'; }
+  else if (d.hvac_action === 'heating') { label = 'HEATING'; col = 'var(--accent)'; bg = 'rgba(240,165,0,0.15)'; }
+  else if (d.hvac_action === 'cooling') { label = 'COOLING'; col = 'var(--accent3)'; bg = 'rgba(91,143,255,0.15)'; }
+  else { label = (d.hvac_action || mode || 'idle').toUpperCase(); col = 'var(--accent2)'; bg = 'rgba(47,214,160,0.15)'; }
+  const badge = vacMk('span', `background:${bg};color:${col}`, label); badge.className = 'badge'; head.appendChild(badge);
+  card.appendChild(head);
+  if (!d.online) { card.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', d.error || 'Home Assistant unreachable')); return card; }
+
+  // room temperature and set point
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const big = vacMk('span', null, d.current_temp_c != null ? d.current_temp_c.toFixed(1) : '\u2014'); big.className = 'hashrate-big'; row.appendChild(big);
+  const u = vacMk('span', null, '\u00b0C'); u.className = 'hashrate-unit'; row.appendChild(u);
+  const sp = vacMk('span', 'margin-left:10px', d.target_temp_c != null ? '\u2192 set point ' + d.target_temp_c + ' \u00b0C' : ''); sp.className = 'hashrate-label'; row.appendChild(sp);
+  card.appendChild(row);
+
+  // stats
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (l, v, c) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, c)); };
+  add('Mode', mode ? mode.replace(/_/g, ' ') : null);
+  if (a.offset != null && a.enabled) add('Price adjustment', (a.offset > 0 ? '+' : '') + a.offset + ' \u00b0C', a.offset > 0 ? 'var(--accent2)' : a.offset < 0 ? 'var(--danger)' : null);
+  if (a.price_now != null) add('Price now', Math.round(a.price_now) + ' \u00f6re' + (a.rank_pct != null ? ` \u00b7 ${100 - a.rank_pct}% cheaper slots` : ''));
+  (d.energy || []).forEach(x => add(x.label.replace(/^.*?\s(?=Energy)/i, ''), x.value + (x.unit ? ' ' + x.unit : '')));
+  (d.protections || []).filter(x => x.state === 'on').forEach(x => add(x.label, 'ACTIVE', 'var(--danger)'));
+  card.appendChild(grid);
+
+  // controls: comfort temperature, mode, standby, price control
+  const ctl = vacMk('div', 'display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-top:16px');
+  const pend = _hpPending[d.id];
+  const base = pend ? pend.v : (a.base != null ? a.base : d.target_temp_c);
+  const stepper = vacMk('div', 'display:flex;align-items:center;gap:8px');
+  stepper.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', 'Comfort'));
+  const btn = (t, delta) => { const b = vacMk('button', 'width:28px;height:28px;border-radius:50%;border:1px solid var(--border2);background:transparent;color:var(--text);font-size:16px;cursor:pointer;line-height:1', t);
+    b.type = 'button'; b.addEventListener('click', () => hpNudge(d.id, delta, base != null ? base : 21, a.enabled)); return b; };
+  stepper.appendChild(btn('\u2212', -0.5));
+  const bl = vacMk('span', 'font-family:var(--mono);font-size:18px;min-width:48px;text-align:center', base != null ? Number(base).toFixed(1) : '\u2014'); bl.id = 'hp-base-' + d.id;
+  stepper.appendChild(bl); stepper.appendChild(btn('+', 0.5));
+  ctl.appendChild(stepper);
+  if ((d.hvac_modes || []).length) {
+    const sel = document.createElement('select');
+    sel.style.cssText = 'background:var(--surface);color:var(--text);border:1px solid var(--border2);border-radius:8px;padding:5px 8px;font-family:var(--mono);font-size:12px';
+    d.hvac_modes.forEach(m => { const o = document.createElement('option'); o.value = m; o.textContent = m.replace(/_/g, ' '); if (m === d.hvac_mode) o.selected = true; sel.appendChild(o); });
+    sel.addEventListener('change', () => hpCommand(d.id, 'set_hvac_mode', {mode: sel.value}));
+    ctl.appendChild(sel);
+  }
+  if (d.standby && d.standby.on != null) ctl.appendChild(hpToggleEl('Standby', d.standby.on, false, on => hpCommand(d.id, 'set_standby', {on})));
+  card.appendChild(ctl);
+
+  // automation
+  const box = vacMk('div', 'margin-top:16px;padding-top:14px;border-top:1px solid var(--border)');
+  const top = vacMk('div', 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px');
+  top.appendChild(vacMk('span', 'font-size:12px;font-weight:600', 'Price control'));
+  if (a.state) {
+    const stCol = {active: 'var(--accent2)', hold: 'var(--accent)', waiting: 'var(--muted)', off: 'var(--muted)', paused: 'var(--muted)', offline: 'var(--danger)', error: 'var(--danger)'}[a.state] || 'var(--muted)';
+    const b2 = vacMk('span', `background:rgba(255,255,255,0.06);color:${stCol}`, String(a.state).toUpperCase()); b2.className = 'badge'; top.appendChild(b2);
+    top.appendChild(hpToggleEl('Auto', a.enabled, false, on => hpControl(d.id, {enabled: on})));
+  } else {
+    if (window._autoStatus) top.appendChild(vacMk('span', 'font-size:12px;color:var(--muted)', 'rule not configured \u2014 add "heatpump_price_rule" to config.json'));
+  }
+  box.appendChild(top);
+  if (a.reason) box.appendChild(vacMk('div', 'font-family:var(--mono);font-size:11px;color:var(--muted)', a.reason));
+  if (a.state === 'hold') {
+    const r2 = vacMk('div', 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap');
+    [['Resume now', {resume: true}], [`Use ${a.target_now} \u00b0C as comfort temperature`, {adopt: true}]].forEach(([t, body]) => {
+      const b = vacMk('button', 'font-family:var(--mono);font-size:11px;padding:4px 12px;border-radius:20px;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--text)', t);
+      b.type = 'button'; b.addEventListener('click', () => hpControl(d.id, body)); r2.appendChild(b);
+    });
+    box.appendChild(r2);
+  }
+  if (a.state) {
+    box.appendChild(hpPlanStrip(a));
+    box.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:8px',
+      `Up to +${a.max_up} / \u2212${a.max_down} \u00b0C around the comfort temperature, in ${a.step} \u00b0C steps, at most one change per ${Math.round(a.min_change_minutes)} min ` +
+      '(the MELCloud cloud is slow). Changing the set point in the Mitsubishi app pauses price control for a while.'));
+  }
+  card.appendChild(box);
+
+  if ((d.discovered || []).length) {
+    const det = vacMk('details', 'margin-top:12px'); det.dataset.vid = d.id + ':hp';
+    det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', `All values from Home Assistant (${d.discovered.length})`));
+    const list = vacMk('div', 'max-height:220px;overflow:auto;margin-top:8px'); list.dataset.sv = d.id + ':hp';
+    d.discovered.forEach(x => {
+      const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+      r.title = x.entity_id;
+      r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+      r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+      list.appendChild(r);
+    });
+    det.appendChild(list); card.appendChild(det);
+  }
+  return card;
+}
+
+function renderHeatPumps(devices) {
+  const section = el('heatpump-section'), grid = el('heatpump-grid');
+  const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'heatpump').map(([id, d]) => ({id, ...d}));
+  if (!items.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+  const auto = window._autoStatus || {};
+  const sig = JSON.stringify([items.map(({timestamp, ...r}) => r), items.map(d => { const a = auto['heatpump_' + d.id]; return a && {...a, ts: 0}; }),
+    Object.entries(_hpPending).map(([k, v]) => [k, v.v]), Math.floor(Date.now() / 60000)]);
+  if (sig === _hpSig && grid.children.length) return;       // nothing changed: keep scroll positions / open dropdowns
+  _hpSig = sig;
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  const sv = {}; grid.querySelectorAll('[data-sv]').forEach(n => { sv[n.dataset.sv] = n.scrollTop; });
+  const mainEl = document.querySelector('main'), mainTop = mainEl ? mainEl.scrollTop : 0;
+  grid.innerHTML = '';
+  items.forEach(d => {
+    const card = heatPumpCard(d, auto['heatpump_' + d.id]);
+    card.querySelectorAll('details').forEach(x => { if (open.has(x.dataset.vid)) x.open = true; });
+    grid.appendChild(card);
+  });
+  grid.querySelectorAll('[data-sv]').forEach(n => { if (sv[n.dataset.sv]) n.scrollTop = sv[n.dataset.sv]; });
+  if (mainEl) mainEl.scrollTop = mainTop;
+}
+
 // ── Cameras (Reolink hub via Home Assistant) ─────────────────────────────────
 // Snapshots are only fetched on request (each one wakes a battery camera), on a new detection, or every
 // snapshot_refresh_s seconds if configured. The picture is kept as a blob so re-rendering costs nothing.
+let _panicOn = false, _panicBusy = false, _panicSince = 0;
 const _camSnap = {};      // "device:camera" -> {url, ts, loading, error, full}
 const _camActive = {};    // "device:camera" -> had active detections at the last render
 const _camPending = {};   // entity_id -> {on, until}
@@ -3206,15 +3427,55 @@ function showCamModal(url, title) {
   m.appendChild(img);
 }
 
-async function camToggle(devId, entityId, on, box) {
-  _camPending[entityId] = {on, until: Date.now() + 30000};
-  if (box) box.disabled = true;
+// POST a command to a device; returns the parsed JSON, or {error, status}
+async function camCommand(devId, command, params) {
   try {
     const res = await fetch(`${API}/api/devices/${devId}/command`, {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({command: 'set_entity', params: {entity_id: entityId, on}})});
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-  } catch (e) { delete _camPending[entityId]; if (box) box.checked = !on; console.error(e); }
-  finally { if (box) box.disabled = false; if (window._lastDevices) renderCameras(window._lastDevices); }
+      body: JSON.stringify({command, params})});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return {error: data.detail || ('HTTP ' + res.status), status: res.status};
+    return data;
+  } catch (e) { return {error: String(e.message || e), status: 0}; }
+}
+
+// Numeric PIN dialog; resolves to the PIN, or null if cancelled
+function askPin(title) {
+  return new Promise(resolve => {
+    const ov = vacMk('div', 'position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,0.8);display:flex;align-items:center;justify-content:center;padding:20px');
+    const box = vacMk('div', 'background:var(--panel);border:1px solid var(--border2);border-radius:14px;padding:22px;max-width:320px;width:100%');
+    box.appendChild(vacMk('div', 'font-size:14px;font-weight:600;margin-bottom:14px', title));
+    const inp = document.createElement('input');
+    inp.type = 'password'; inp.inputMode = 'numeric'; inp.autocomplete = 'off'; inp.placeholder = 'PIN';
+    inp.style.cssText = 'width:100%;box-sizing:border-box;background:var(--surface);color:var(--text);border:1px solid var(--border2);border-radius:8px;padding:10px 12px;font-family:var(--mono);font-size:18px;letter-spacing:.3em;text-align:center';
+    box.appendChild(inp);
+    const row = vacMk('div', 'display:flex;gap:10px;margin-top:14px;justify-content:flex-end');
+    const done = v => { ov.remove(); resolve(v); };
+    const cancel = vacMk('button', 'font-family:var(--mono);font-size:12px;padding:7px 16px;border-radius:8px;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--muted)', 'Cancel');
+    const ok = vacMk('button', 'font-family:var(--mono);font-size:12px;padding:7px 16px;border-radius:8px;cursor:pointer;border:1px solid #ff6b6b;background:#d92b2b;color:#fff', 'OK');
+    cancel.type = ok.type = 'button';
+    cancel.addEventListener('click', () => done(null));
+    ok.addEventListener('click', () => done(inp.value || null));
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') done(inp.value || null); if (e.key === 'Escape') done(null); });
+    row.appendChild(cancel); row.appendChild(ok); box.appendChild(row); ov.appendChild(box);
+    document.body.appendChild(ov); inp.focus();
+  });
+}
+
+async function camToggle(devId, entityId, on, box) {
+  let pin = null;
+  if (_panicOn) {                                   // dashboard is locked while the alarm is active
+    pin = await askPin('Alarm active \u2014 enter the PIN to change this');
+    if (pin == null) { if (box) box.checked = !on; return; }
+  }
+  _camPending[entityId] = {on, until: Date.now() + 30000};
+  if (box) box.disabled = true;
+  const r = await camCommand(devId, 'set_entity', {entity_id: entityId, on, pin});
+  if (r.error) {
+    delete _camPending[entityId]; if (box) box.checked = !on;
+    if (r.status === 403) alert(r.error); else console.error(r.error);
+  }
+  if (box) box.disabled = false;
+  if (window._lastDevices) renderCameras(window._lastDevices);
 }
 
 function camToggleEl(devId, t, online) {
@@ -3222,7 +3483,7 @@ function camToggleEl(devId, t, online) {
   const on = pend && Date.now() < pend.until ? pend.on : t.on;
   const wrap = vacMk('label', 'display:flex;align-items:center;gap:6px');
   wrap.title = t.label;
-  wrap.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', t.label));
+  wrap.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', (_panicOn ? '\u{1F512} ' : '') + t.label));
   const sw = vacMk('label'); sw.className = 'toggle'; sw.style.margin = '0';
   const inp = document.createElement('input'); inp.type = 'checkbox'; inp.checked = !!on; inp.disabled = !online || t.on == null;
   inp.addEventListener('change', () => camToggle(devId, t.entity_id, inp.checked, inp));
@@ -3348,13 +3609,15 @@ let _camSig = '';
 function renderCameras(devices) {
   const section = el('cameras-section'), grid = el('cameras-grid');
   const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'camera_hub').map(([id, d]) => ({id, ...d}));
+  if (Date.now() - _panicSince > 5000) _panicOn = items.some(d => d.panic && d.panic.active);
+  panicRefresh();
   if (!items.length) { section.style.display = 'none'; return; }
   section.style.display = '';
 
   // Skip the rebuild when nothing changed (the poll runs every few seconds; rebuilding resets scroll positions)
   const snapState = Object.entries(_camSnap).map(([k, v]) => [k, v.url || '', v.loading ? 1 : 0, v.error || '', v.full ? 1 : 0]);
   const pend = Object.entries(_camPending).filter(([, p]) => Date.now() < p.until).map(([k, p]) => [k, p.on]);
-  const sig = JSON.stringify([items.map(({timestamp, ...r}) => r), snapState, pend, grid.offsetWidth > 0,
+  const sig = JSON.stringify([items.map(({timestamp, ...r}) => r), snapState, pend, _panicOn, grid.offsetWidth > 0,
     Math.floor(Date.now() / 60000), items.some(d => d.snapshot_refresh_s > 0) ? Math.floor(Date.now() / 10000) : 0]);
   if (sig === _camSig && grid.children.length) return;
   _camSig = sig;
@@ -3408,6 +3671,43 @@ function renderCameras(devices) {
   grid.querySelectorAll('[data-sv]').forEach(n => { if (sv[n.dataset.sv]) n.scrollTop = sv[n.dataset.sv]; });
   if (mainEl) mainEl.scrollTop = mainTop;
 }
+
+// ── Distress button: siren + floodlight at 100 % on all cameras; stopping needs the PIN ──
+function camHubIds() {
+  return Object.entries(window._lastDevices || {}).filter(([, d]) => d && d.device_type === 'camera_hub').map(([id]) => id);
+}
+
+function panicRefresh() {
+  const b = el('panic-btn'); if (!b) return;
+  b.hidden = !camHubIds().length;
+  b.classList.toggle('active', _panicOn);
+  b.disabled = _panicBusy;
+  b.textContent = _panicBusy ? '\u2026' : _panicOn ? '\u25A0 STOP ALARM' : '\u{1F6A8} DISTRESS';
+  b.title = _panicOn ? 'Siren and lights are on. Enter the PIN to stop and restore the lights.'
+                     : 'Turn on the siren and lights of all cameras at 100 %';
+}
+
+async function panicPress() {
+  if (_panicBusy) return;
+  const ids = camHubIds(); if (!ids.length) return;
+  const turnOn = !_panicOn;
+  let pin = null;
+  if (!turnOn) {
+    pin = await askPin('Enter the PIN to stop the alarm and restore the lights');
+    if (pin == null) return;
+  }
+  _panicBusy = true; panicRefresh();
+  const results = await Promise.all(ids.map(id => camCommand(id, turnOn ? 'panic' : 'panic_off', turnOn ? {} : {pin})));
+  _panicBusy = false;
+  const failed = results.filter(r => r.error), sent = results.filter(r => !r.error);
+  if (sent.length) { _panicOn = turnOn; _panicSince = Date.now(); }
+  panicRefresh();
+  if (window._lastDevices) renderCameras(window._lastDevices);
+  const partial = sent.flatMap(r => (r.result && r.result.errors) || []);
+  if (failed.length) alert((turnOn ? 'Distress failed: ' : 'Could not stop the alarm: ') + failed.map(r => r.error).join('; '));
+  else if (partial.length) alert('Some devices did not respond: ' + partial.join('; '));
+}
+el('panic-btn').addEventListener('click', panicPress);
 
 // ── House electricity cost over time (smart meter) ───────────────────────────
 let _hcData = null, _hcView = 'days', _hcLastLoad = 0, _hcPoints = [];
@@ -3553,6 +3853,6 @@ function renderHouseCosts() {
   if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
 })();
 </script>
-<script src="/static/ui-compact.js?v=4"></script>
+<script src="/static/ui-compact.js?v=6"></script>
 </body>
 </html>

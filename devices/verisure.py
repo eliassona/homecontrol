@@ -25,9 +25,15 @@ config.json keys (under "verisure" device):
   username        Verisure account email (used in GraphQL query, not for auth)
   cookie_file     Path to pickle cookie file (e.g. "verisure_cookie.pkl")
   installation    Installation index or alias string (default: 0)
-  poll_interval   Seconds between polls (default: 60)
+  poll_interval   Seconds between polls (default: 60). The alarm automation (alarm_panic_rule) reacts within one
+                  poll interval, so a lower value (e.g. 20) means a faster reaction.
   door_labels     Optional dict mapping deviceLabel -> friendly name
                   e.g. {"3SJP H3ZZ": "Front door", "2CVH 8CMF": "Back door"}
+
+snapshot() also returns "recent_events": the newest entries of the Verisure event log
+  [{"id", "time", "category", "type", "area", "user", "arm_state"}, ...]
+(or "recent_events_error" if the event log could not be read). The alarm automation watches it for
+intrusion / SOS events. Open /api/devices/verisure to see which category names your system uses.
 """
 
 import asyncio
@@ -203,6 +209,47 @@ def _fetch_all(username: str, cookie_file: str, installation, door_labels: dict)
     except Exception as e:
         log.warning(f"Could not fetch smartplugs: {e}")
         result["smartplugs"] = []
+
+    # ── Recent events (event log): used by the alarm automation to notice an alarm going off ──
+    # Same custom-query approach as the door/window sensors. A failure here never breaks the rest of the snapshot.
+    try:
+        resp = session._post(
+            url="/graphql",
+            headers={"APPLICATION_ID": "PS_PYTHON", "Content-Type": "application/json"},
+            cookies=session._cookies,
+            json={
+                "operationName": "EventLog",
+                "variables": {"giid": session._giid, "offset": 0, "pagesize": 30},
+                "query": (
+                    "query EventLog($giid: String!, $offset: Int!, $pagesize: Int!) { installation(giid: $giid) { "
+                    "eventLog(offset: $offset, pagesize: $pagesize) { pagedList { "
+                    "device { deviceLabel area } gatewayArea eventType eventCategory eventId eventTime "
+                    "userName armState } } } }"
+                ),
+            },
+        )
+        body = resp.json()
+        if "errors" in body:
+            raise ValueError(f"GraphQL errors: {body['errors']}")
+        items = ((((body.get("data") or {}).get("installation") or {}).get("eventLog") or {}).get("pagedList")) or []
+        events = []
+        for e in items:
+            dev = e.get("device") or {}
+            area = dev.get("area") or e.get("gatewayArea") or dev.get("deviceLabel") or ""
+            etime, etype = e.get("eventTime") or "", e.get("eventType") or ""
+            events.append({
+                "id":        e.get("eventId") or f"{etime}|{etype}|{area}",
+                "time":      etime,
+                "category":  e.get("eventCategory") or "",
+                "type":      etype,
+                "area":      area,
+                "user":      e.get("userName") or "",
+                "arm_state": e.get("armState") or "",
+            })
+        result["recent_events"] = events
+    except Exception as e:
+        log.warning(f"Could not fetch event log: {e}")
+        result["recent_events_error"] = str(e)
 
     # ── Summary counts ────────────────────────────────────────────────────────
     result["open_doors"]    = sum(1 for d in result["door_window"] if d["state"] == "OPEN")

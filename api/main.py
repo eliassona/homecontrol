@@ -29,8 +29,11 @@ from devices.home_assistant import HomeAssistant
 from devices.roborock_ha import RoborockHA
 from devices.lg_thinq_ha import LgThinqHA
 from devices.reolink_ha import ReolinkHA
+from devices.melcloud_ha import MelcloudHA
 from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
+from api.alarm_rules import AlarmPanicRule
+from api.heatpump_rules import HeatPumpPriceRule
 import api.tesla_rules as tesla_rules_module
 from api.pricing import Pricing
 from api.notifier import ChargeNotifier, EmailSender
@@ -39,6 +42,8 @@ from api.house_cost import HouseCostRecorder
 
 # Register the smart charging rule with the automator
 RULE_CLASSES["tesla_smart_charge_rule"] = TeslaSmartChargeRule
+RULE_CLASSES["alarm_panic_rule"] = AlarmPanicRule
+RULE_CLASSES["heatpump_price_rule"] = HeatPumpPriceRule
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,6 +79,7 @@ DEVICE_CLASSES = {
     "roborock_ha":          RoborockHA,
     "lg_thinq_ha":          LgThinqHA,
     "reolink_ha":           ReolinkHA,
+    "melcloud_ha":          MelcloudHA,
 }
 
 def build_device(device_cfg: dict):
@@ -194,7 +200,10 @@ async def send_command(device_id: str, payload: dict):
     device = registry.get(device_id)
     if not device:
         raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
-    result = await device.command(payload.get("command"), payload.get("params", {}))
+    try:
+        result = await device.command(payload.get("command"), payload.get("params", {}))
+    except PermissionError as e:                       # e.g. wrong / missing PIN
+        raise HTTPException(status_code=403, detail=str(e))
     return {"ok": True, "result": result}
 
 # ── Persistent state ─────────────────────────────────────────────────────────
@@ -234,6 +243,19 @@ async def get_automation_status():
         for r in automator._rules
         if hasattr(r, "status")
     }
+
+@app.post("/api/automation/{rule_name}/control")
+async def control_rule(rule_name: str, payload: dict):
+    """Change settings of a rule that supports it (e.g. heat pump comfort temperature / on-off)."""
+    rule = next((r for r in (automator._rules if automator else [])
+                 if r.name == rule_name and hasattr(r, "control")), None)
+    if not rule:
+        raise HTTPException(status_code=404, detail=f"Rule '{rule_name}' not found or not controllable")
+    try:
+        status = await rule.control(payload or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "status": status}
 
 @app.get("/api/charging/history")
 async def charging_history(date: str = None):
@@ -312,7 +334,7 @@ async def get_config():
     device_cfg = {}
     for k, v in cfg.get("devices", {}).items():
         device_cfg[k] = {dk: dv for dk, dv in v.items()
-                         if dk not in ("password", "username", "token", "token_file", "cookie_file")}
+                         if dk not in ("password", "username", "token", "token_file", "cookie_file", "panic_pin")}
     return {
         "dashboard":  cfg.get("dashboard", {}),
         "devices":    device_cfg,
