@@ -7,6 +7,7 @@ Config is loaded from config.json at the project root.
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +35,8 @@ from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
 from api.alarm_rules import AlarmPanicRule
 from api.heatpump_rules import HeatPumpPriceRule
+from api.mailwatch import MailWatcher
+import api.mail_reactions as mail_reactions
 import api.tesla_rules as tesla_rules_module
 from api.pricing import Pricing
 from api.notifier import ChargeNotifier, EmailSender
@@ -107,10 +110,11 @@ automator = None
 notifier  = None
 recorder  = None
 house_recorder = None
+mail_watcher = None
 
 @app.on_event("startup")
 async def startup():
-    global automator, notifier, recorder, house_recorder
+    global automator, notifier, recorder, house_recorder, mail_watcher
 
     for device_id, device_cfg in cfg.get("devices", {}).items():
         device = build_device(device_cfg)
@@ -140,6 +144,11 @@ async def startup():
     house_recorder = HouseCostRecorder(registry, cfg.get("history", {}), cfg.get("pricing", {}))
     await house_recorder.start()
 
+    # E-mail (iCloud mailbox that Verisure notifies): react within seconds of a mail arriving (IMAP IDLE)
+    mail_watcher = MailWatcher(cfg.get("mail", {}), mail_reactions.react,
+                               SimpleNamespace(registry=registry, automator=automator, cfg=cfg))
+    await mail_watcher.start()
+
     print(f"HomeControl running — {len(registry.list_devices())} device(s), "
           f"{len(rules_cfg)} rule(s)")
 
@@ -156,6 +165,8 @@ async def shutdown():
         await recorder.stop()
     if house_recorder:
         await house_recorder.stop()
+    if mail_watcher:
+        await mail_watcher.stop()
     if automator:
         await automator.stop()
     await registry.stop_all()
@@ -256,6 +267,13 @@ async def control_rule(rule_name: str, payload: dict):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "status": status}
+
+@app.get("/api/mail")
+async def get_mail():
+    """Mail watcher status and the most recent e-mails (subject, sender, text, what HomeControl did about them)."""
+    if not mail_watcher:
+        return {"status": {"state": "disabled"}, "mails": []}
+    return {"status": mail_watcher.status(), "mails": mail_watcher.recent}
 
 @app.get("/api/charging/history")
 async def charging_history(date: str = None):

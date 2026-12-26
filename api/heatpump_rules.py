@@ -12,6 +12,19 @@ How the offset is chosen (all prices known today + tomorrow once published):
   4. If the whole day is nearly flat (spread < min_spread_ore) nothing is changed.
   set point = base + offset, clamped to the unit's min/max.
 
+Living room feedback (optional, "room_sensor": "living_room_sensor"):
+  The unit measures at its own spot (the stairs), not where you sit. With a room sensor "comfort" means the LIVING ROOM
+  temperature and the set point becomes:   comfort + price adjustment + room trim
+  - room trim: a slow learned correction (0.5 °C per step, at most one step per trim_interval_minutes) that moves the
+    unit's set point until the living room really reaches the comfort temperature. It only learns in "neutral" periods
+    (price adjustment 0 for trim_settle_minutes) so deliberate pre-heating / setbacks are not mistaken for errors, and
+    it also absorbs sun, cooking, open doors... It is limited to +-max_trim and kept in heatpump_state.json.
+  - guard-rails (use the actual room temperature): a price setback is skipped if the room is already more than
+    room_floor_below_base below comfort, and pre-heating is skipped if the room is already more than
+    room_ceiling_above_base above comfort.
+  - if the sensor has no fresh reading (older than sensor_max_age_minutes) the last trim is kept and the rule falls back
+    to price-only control.
+
 Protections (the MELCloud cloud is slow and rate limited):
   - at most one change per min_change_minutes (default 30)
   - if somebody changes the set point somewhere else (MELCloud app, remote), the rule backs off for
@@ -37,7 +50,16 @@ config.json -> automation.rules (put it AFTER the miner rule: the dashboard trea
     "min_spread_ore": 20,
     "smoothing_slots": 4,
     "modes": ["heat", "auto", "heat_cool"],
-    "check_seconds": 60
+    "check_seconds": 60,
+
+    "room_sensor": "living_room_sensor",   // optional: device id of the living room sensor (shelly_ht)
+    "max_trim": 2.0,
+    "trim_interval_minutes": 60,
+    "trim_settle_minutes": 60,
+    "trim_deadband": 0.3,
+    "room_floor_below_base": 1.5,
+    "room_ceiling_above_base": 1.0,
+    "sensor_max_age_minutes": 180
   }
 """
 
@@ -80,10 +102,21 @@ class HeatPumpPriceRule(BaseRule):
         self.modes = {str(m).lower() for m in cfg.get("modes", ["heat", "auto", "heat_cool"])}
         self.check_s = float(cfg.get("check_seconds", 60))
         self.tz_name = cfg.get("timezone", "Europe/Stockholm")
+        self.room_id = cfg.get("room_sensor")
+        self.max_trim = float(cfg.get("max_trim", 2.0))
+        self.trim_interval_s = float(cfg.get("trim_interval_minutes", 60)) * 60
+        self.trim_settle_s = float(cfg.get("trim_settle_minutes", 60)) * 60
+        self.trim_deadband = float(cfg.get("trim_deadband", 0.3))
+        self.floor_below = float(cfg.get("room_floor_below_base", 1.5))
+        self.ceiling_above = float(cfg.get("room_ceiling_above_base", 1.0))
+        self.sensor_max_age_s = float(cfg.get("sensor_max_age_minutes", 180)) * 60
         self._path = Path(__file__).parent.parent / "heatpump_state.json"
         saved = self._load()
         self.enabled: bool = bool(saved.get("enabled", cfg.get("enabled", True)))
         self.base: Optional[float] = saved.get("base", cfg.get("base_temp"))
+        self.trim: float = float(saved.get("trim", 0.0)) if self.room_id else 0.0
+        self._neutral_since: Optional[float] = None
+        self._last_trim_ts = 0.0
         self._last_set: Optional[float] = None
         self._last_set_ts = 0.0
         self._last_change_ts = 0.0
@@ -105,7 +138,7 @@ class HeatPumpPriceRule(BaseRule):
                 data = json.loads(self._path.read_text())
             except Exception:
                 data = {}
-            data[self.name] = {"enabled": self.enabled, "base": self.base}
+            data[self.name] = {"enabled": self.enabled, "base": self.base, "trim": self.trim}
             self._path.write_text(json.dumps(data, indent=2))
         except Exception as e:
             log.warning("could not save heat pump state: %s", e)
@@ -166,6 +199,51 @@ class HeatPumpPriceRule(BaseRule):
             out.append((slots[i], p, self._offset_for(p)))
         return out
 
+    def _room(self, now: float):
+        """(temperature, None) from a fresh room sensor reading, else (None, reason)."""
+        if not self.room_id:
+            return None, "not configured"
+        dev = self.registry.get(self.room_id)
+        if not dev:
+            return None, f"device '{self.room_id}' not found"
+        snap = dev.cached_snapshot()
+        t = snap.get("temperature", snap.get("temperature_c"))
+        if t is None:
+            return None, "no reading yet"
+        seen = snap.get("last_seen")
+        if seen:
+            try:
+                dt = datetime.fromisoformat(str(seen).replace("Z", "+00:00"))
+                age = now - dt.timestamp()
+                if age > self.sensor_max_age_s:
+                    return None, f"last reading {age / 60:.0f} min old"
+            except ValueError:
+                pass
+        elif snap.get("stale"):
+            return None, "stale"
+        return float(t), None
+
+    def _learn_trim(self, now: float, raw_off: float, room: float):
+        """Slowly move the trim so the living room reaches the comfort temperature (neutral price periods only)."""
+        if raw_off != 0:
+            self._neutral_since = None
+            return
+        if self._neutral_since is None:
+            self._neutral_since = now
+            return
+        if now - self._neutral_since < self.trim_settle_s:
+            return
+        if now - max(self._last_trim_ts, self._last_change_ts) < self.trim_interval_s:
+            return
+        err = self.base - room
+        if abs(err) < self.trim_deadband:
+            return
+        new = round(max(-self.max_trim, min(self.max_trim, self.trim + (self.step if err > 0 else -self.step))), 2)
+        if new != self.trim:
+            log.info("[%s] living room %.1f °C vs comfort %.1f → trim %+g → %+g °C", self.name, room, self.base, self.trim, new)
+            self.trim, self._last_trim_ts = new, now
+            self._save()
+
     def _quantize(self, t: float, hp: dict) -> float:
         step = hp.get("temp_step") or self.step
         t = round(round(t / step) * step, 2)
@@ -185,7 +263,7 @@ class HeatPumpPriceRule(BaseRule):
         st = self._status
         st["ts"] = datetime.now(self._tz()).isoformat(timespec="seconds")
         st.update(enabled=self.enabled, base=self.base, max_up=self.max_up, max_down=self.max_down, step=self.step,
-                  min_change_minutes=self.min_change_s / 60, hold_until=None)
+                  min_change_minutes=self.min_change_s / 60, hold_until=None, room_configured=bool(self.room_id))
         if not dev:
             st.update(state="error", reason=f"device '{self.climate_id}' not found")
             return
@@ -212,16 +290,21 @@ class HeatPumpPriceRule(BaseRule):
         st["rank_pct"] = round(cur[1] * 100) if cur else None
         st["offset"] = cur[2] if cur else None
         st["target_now"], st["current_temp"] = target, hp.get("current_temp_c")
+        room, room_note = self._room(now)
+        st.update(room_temp=room, room_note=room_note, trim=self.trim if self.room_id else None)
 
         if not self.enabled:
             if force and self.base is not None and target is not None and abs(target - self.base) >= 0.25:
                 await self._set(dev, self._quantize(self.base, hp), now)
+            self._neutral_since = None
             st.update(state="off", reason="price control is switched off", offset=0.0)
             return
         if getattr(self, "_manual", False):
+            self._neutral_since = None
             st.update(state="paused", reason="dashboard is in MANUAL mode — automation paused")
             return
         if mode not in self.modes:
+            self._neutral_since = None
             st.update(state="idle", reason=f"unit mode is '{mode or 'off'}' — only acts in {sorted(self.modes)}")
             return
 
@@ -233,6 +316,7 @@ class HeatPumpPriceRule(BaseRule):
             log.info("[%s] set point changed outside HomeControl (%.1f) — holding for %d min",
                      self.name, target, self.hold_s / 60)
         if self._hold_until > now:
+            self._neutral_since = None
             until = datetime.fromtimestamp(self._hold_until, tz)
             st.update(state="hold", hold_until=until.isoformat(timespec="minutes"),
                       reason=f"set point was changed manually ({target} °C) — price control resumes at {until:%H:%M}")
@@ -245,8 +329,24 @@ class HeatPumpPriceRule(BaseRule):
         label = "cheap" if p < 0.375 else "expensive" if p > 0.625 else "average"
         if self._flat:
             label = "flat (no big price differences today)"
-        desired = self._quantize(self.base + off, hp)
-        why = f"price {cur[0]['ore']:.0f} öre is {label} (cheaper than {100 - round(p * 100)} % of slots) → {(f"{off:+g} °C" if off else "no offset")}"
+        raw_off = off
+        guard = None
+        if room is not None:
+            lo, hi = self.base - self.floor_below, self.base + self.ceiling_above
+            if off < 0 and room < lo:
+                off, guard = 0.0, f"living room {room:.1f} °C is below {lo:.1f} — price setback skipped"
+            elif off > 0 and room > hi:
+                off, guard = 0.0, f"living room {room:.1f} °C is above {hi:.1f} — no pre-heating"
+            self._learn_trim(now, raw_off, room)
+        else:
+            self._neutral_since = None
+        desired = self._quantize(self.base + off + self.trim, hp)
+        why = f"price {cur[0]['ore']:.0f} öre is {label} (cheaper than {100 - round(p * 100)} % of slots) → {(f'{raw_off:+g} °C' if raw_off else 'no offset')}"
+        if guard:
+            why += " · " + guard
+        if self.room_id:
+            why += (f" · room {room:.1f} °C" if room is not None else f" · room sensor unavailable ({room_note})") + f", trim {self.trim:+g} °C"
+        st.update(guard=guard, offset_effective=off)
         if target is not None and abs(desired - target) < 0.25:
             self._last_set = target
             st.update(state="active", reason=why + f" — set point already {target:g} °C", target_wanted=desired)
@@ -279,6 +379,8 @@ class HeatPumpPriceRule(BaseRule):
             if t is None:
                 raise ValueError("no set point to adopt")
             self.base, self._hold_until, self._last_set, force = t, 0.0, t, True
+        if p.get("reset_trim"):
+            self.trim, force = 0.0, True
         if p.get("resume"):
             self._hold_until, force = 0.0, True
         if "enabled" in p:

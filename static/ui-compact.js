@@ -26,7 +26,7 @@
   const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['heatpump-section', 'Heating', 4], ['sec-weather', 'Outside', 6],
     ['verisure-section', 'Alarm', 7], ['cameras-section', 'Cameras', 8], ['laundry-section', 'Laundry', 9], ['appliances-section', 'Kitchen', 10],
     ['vacuum-section', 'Robot vacuum', 11], ['lights-section', 'Lights', 12], ['room-sensors-section', 'Rooms', 13],
-    ['sec-automation', 'Automation', 14], ['sec-miner', 'Miner', 15], ['markets-section', 'Bitcoin', 16]];
+    ['sec-automation', 'Automation', 14], ['sec-miner', 'Miner', 15], ['markets-section', 'Bitcoin', 16], ['mail-section', 'Mail', 17]];
   const GLANCE = ['sec-power', 'sec-price', 'sec-weather', 'sec-tesla', 'heatpump-section', 'verisure-section', 'cameras-section', 'sec-miner'];
 
   let saved = {};
@@ -187,7 +187,9 @@
         const subs = [];
         if (h.target_temp_c != null) subs.push('set ' + h.target_temp_c + '°C' + (a.enabled && a.offset ? ' (' + (a.offset > 0 ? '+' : '') + a.offset + ' price)' : ''));
         if (a.state === 'hold') subs.push('manual hold');
-        M['heatpump-section'] = {v: h.current_temp_c != null ? h.current_temp_c.toFixed(1) + '°C' : '—', sub: subs.join(' · '),
+        const rt = a.room_temp != null ? a.room_temp : h.current_temp_c;
+        if (a.room_temp != null) subs.unshift('living room');
+        M['heatpump-section'] = {v: rt != null ? rt.toFixed(1) + '°C' : '—', sub: subs.join(' · '),
           t: h.hvac_action === 'heating' ? 'warn' : a.state === 'hold' ? 'warn' : ''};
       }
     }
@@ -208,10 +210,23 @@
           v: act.length ? act.flatMap(x => x.active).filter((x, i, a) => a.indexOf(x) === i).join(' · ') : off.length ? off.length + ' offline' : 'Quiet',
           sub: subs.join(' · ') || cams.length + ' cameras',
           t: act.length ? 'bad' : off.length || (bats.length && Math.min(...bats) < 20) ? 'warn' : 'good'};
+        if (hub.quiet && hub.quiet.active) {                      // notifications are switched off: make that visible
+          M['cameras-section'].sub = 'QUIET MODE (no sirens / push)' + (M['cameras-section'].sub ? ' · ' + M['cameras-section'].sub : '');
+          if (M['cameras-section'].t === 'good') M['cameras-section'].t = 'warn';
+        }
       }
     }
     if (hubs.some(h => h.panic && h.panic.active))
       M['cameras-section'] = {v: 'ALARM ON', sub: 'siren + lights on · PIN needed to stop', t: 'bad'};
+    const ml = window._mail;
+    if (ml && ml.status && ml.status.state && ml.status.state !== 'disabled') {
+      const s = ml.status, last = (ml.mails || [])[0];
+      let ago = 'no mail yet';
+      if (last) { const mins = Math.round((Date.now() - new Date(last.received).getTime()) / 60000);
+        ago = 'last: ' + (mins < 1 ? 'just now' : mins < 60 ? mins + ' min ago' : mins < 1440 ? Math.floor(mins / 60) + ' h ago' : Math.floor(mins / 1440) + ' d ago'); }
+      M['mail-section'] = {v: s.state === 'listening' ? 'Listening' : s.state === 'error' ? 'Error' : 'Connecting', sub: ago,
+        t: s.state === 'listening' ? 'good' : s.state === 'error' ? 'bad' : 'warn'};
+    }
     const rooms = vals(d, x => x.device_type === 'room_sensor' && x.temperature != null);
     if (rooms.length) M['room-sensors-section'] = {v: (rooms.reduce((a, x) => a + x.temperature, 0) / rooms.length).toFixed(1) + '°C',
       sub: rooms.length + ' sensor' + (rooms.length > 1 ? 's' : '') + ' (avg)'};

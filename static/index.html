@@ -179,7 +179,7 @@
   .panic-btn.active { background: #ff1f1f; animation: panicpulse 1s infinite; }
   @keyframes panicpulse { 0% { box-shadow: 0 0 0 0 rgba(255,60,60,.75); } 100% { box-shadow: 0 0 0 12px rgba(255,60,60,0); } }
 </style>
-<link rel="stylesheet" href="/static/ui-compact.css?v=6">
+<link rel="stylesheet" href="/static/ui-compact.css?v=10">
 </head>
 <body>
 <div class="app">
@@ -752,6 +752,12 @@
     <div id="cameras-section" style="display:none">
       <div class="section-label">Cameras</div>
       <div id="cameras-grid" style="display:grid;gap:14px"></div>
+    </div>
+
+    <!-- Mail (Verisure notifications in an iCloud mailbox, received via IMAP IDLE) -->
+    <div id="mail-section" style="display:none">
+      <div class="section-label">Mail</div>
+      <div id="mail-panel"></div>
     </div>
 
     <!-- Coming soon -->
@@ -2806,6 +2812,7 @@ async function poll() {
     renderLaundry(devices);
     renderCameras(devices);
     renderHeatPumps(devices);
+    loadMail();
     loadLaundryCosts(devices);
     renderRoomSensors(devices);
     if (devices.home_assistant) renderAppliances(devices.home_assistant);
@@ -3272,15 +3279,22 @@ function heatPumpCard(d, a) {
 
   // room temperature and set point
   const row = vacMk('div'); row.className = 'hashrate-row';
-  const big = vacMk('span', null, d.current_temp_c != null ? d.current_temp_c.toFixed(1) : '\u2014'); big.className = 'hashrate-big'; row.appendChild(big);
+  const roomT = a.room_temp != null ? a.room_temp : null;
+  const shown = roomT != null ? roomT : d.current_temp_c;
+  const big = vacMk('span', null, shown != null ? shown.toFixed(1) : '\u2014'); big.className = 'hashrate-big'; row.appendChild(big);
   const u = vacMk('span', null, '\u00b0C'); u.className = 'hashrate-unit'; row.appendChild(u);
-  const sp = vacMk('span', 'margin-left:10px', d.target_temp_c != null ? '\u2192 set point ' + d.target_temp_c + ' \u00b0C' : ''); sp.className = 'hashrate-label'; row.appendChild(sp);
+  const sp = vacMk('span', 'margin-left:10px', (roomT != null ? 'living room \u00b7 unit reads ' + (d.current_temp_c != null ? d.current_temp_c.toFixed(1) : '?') + ' \u00b0C ' : '') +
+    (d.target_temp_c != null ? '\u2192 set point ' + d.target_temp_c + ' \u00b0C' : '')); sp.className = 'hashrate-label'; row.appendChild(sp);
   card.appendChild(row);
 
   // stats
   const grid = vacMk('div'); grid.className = 'miner-stats';
   const add = (l, v, c) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, c)); };
   add('Mode', mode ? mode.replace(/_/g, ' ') : null);
+  if (a.room_configured) {
+    add('Living room', roomT != null ? roomT.toFixed(1) + ' \u00b0C' : 'no data' + (a.room_note ? ' (' + a.room_note + ')' : ''), roomT == null ? 'var(--accent)' : null);
+    if (a.trim != null) add('Room trim', (a.trim > 0 ? '+' : '') + a.trim + ' \u00b0C');
+  }
   if (a.offset != null && a.enabled) add('Price adjustment', (a.offset > 0 ? '+' : '') + a.offset + ' \u00b0C', a.offset > 0 ? 'var(--accent2)' : a.offset < 0 ? 'var(--danger)' : null);
   if (a.price_now != null) add('Price now', Math.round(a.price_now) + ' \u00f6re' + (a.rank_pct != null ? ` \u00b7 ${100 - a.rank_pct}% cheaper slots` : ''));
   (d.energy || []).forEach(x => add(x.label.replace(/^.*?\s(?=Energy)/i, ''), x.value + (x.unit ? ' ' + x.unit : '')));
@@ -3292,7 +3306,7 @@ function heatPumpCard(d, a) {
   const pend = _hpPending[d.id];
   const base = pend ? pend.v : (a.base != null ? a.base : d.target_temp_c);
   const stepper = vacMk('div', 'display:flex;align-items:center;gap:8px');
-  stepper.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', 'Comfort'));
+  stepper.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', a.room_configured ? 'Comfort (living room)' : 'Comfort'));
   const btn = (t, delta) => { const b = vacMk('button', 'width:28px;height:28px;border-radius:50%;border:1px solid var(--border2);background:transparent;color:var(--text);font-size:16px;cursor:pointer;line-height:1', t);
     b.type = 'button'; b.addEventListener('click', () => hpNudge(d.id, delta, base != null ? base : 21, a.enabled)); return b; };
   stepper.appendChild(btn('\u2212', -0.5));
@@ -3322,6 +3336,12 @@ function heatPumpCard(d, a) {
   }
   box.appendChild(top);
   if (a.reason) box.appendChild(vacMk('div', 'font-family:var(--mono);font-size:11px;color:var(--muted)', a.reason));
+  if (a.room_configured && a.trim) {
+    const rb = vacMk('button', 'font-family:var(--mono);font-size:11px;padding:3px 10px;border-radius:20px;cursor:pointer;border:1px solid var(--border2);background:transparent;color:var(--muted);margin-top:8px',
+      'Reset room trim (' + (a.trim > 0 ? '+' : '') + a.trim + ' \u00b0C)');
+    rb.type = 'button'; rb.title = 'Forget what was learned about the living room'; rb.addEventListener('click', () => hpControl(d.id, {reset_trim: true}));
+    box.appendChild(rb);
+  }
   if (a.state === 'hold') {
     const r2 = vacMk('div', 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap');
     [['Resume now', {resume: true}], [`Use ${a.target_now} \u00b0C as comfort temperature`, {adopt: true}]].forEach(([t, body]) => {
@@ -3334,7 +3354,8 @@ function heatPumpCard(d, a) {
     box.appendChild(hpPlanStrip(a));
     box.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:8px',
       `Up to +${a.max_up} / \u2212${a.max_down} \u00b0C around the comfort temperature, in ${a.step} \u00b0C steps, at most one change per ${Math.round(a.min_change_minutes)} min ` +
-      '(the MELCloud cloud is slow). Changing the set point in the Mitsubishi app pauses price control for a while.'));
+      '(the MELCloud cloud is slow). Changing the set point in the Mitsubishi app pauses price control for a while.' +
+      (a.room_configured ? ' Set point = comfort + price adjustment + room trim; the trim slowly learns how far the unit must be set to reach the comfort temperature in the living room.' : '')));
   }
   card.appendChild(box);
 
@@ -3375,6 +3396,87 @@ function renderHeatPumps(devices) {
   });
   grid.querySelectorAll('[data-sv]').forEach(n => { if (sv[n.dataset.sv]) n.scrollTop = sv[n.dataset.sv]; });
   if (mainEl) mainEl.scrollTop = mainTop;
+}
+
+// ── Mail: e-mails received in the mailbox Verisure notifies (HomeControl reacts to them, see api/mail_reactions.py) ──
+let _mailSig = '';
+const _mailOpen = new Set();
+
+async function loadMail() {
+  try {
+    const res = await fetch(`${API}/api/mail`);
+    if (!res.ok) return;
+    window._mail = await res.json();
+    renderMail(window._mail);
+  } catch (e) { /* optional card */ }
+}
+
+function mailSender(m) {
+  const n = String(m.from || '').replace(/<.*?>/, '').replace(/["']/g, '').trim();
+  return n || m.from_addr || '?';
+}
+
+function renderMail(d) {
+  const sec = el('mail-section'), box = el('mail-panel');
+  const st = d.status || {};
+  if (!st.state || st.state === 'disabled') { sec.style.display = 'none'; return; }
+  sec.style.display = '';
+  const mails = d.mails || [];
+  const sig = JSON.stringify([st, mails.map(m => [m.uid, m.reaction]), Math.floor(Date.now() / 60000)]);
+  if (sig === _mailSig && box.children.length) return;
+  _mailSig = sig;
+  box.innerHTML = '';
+
+  const panel = vacMk('div'); panel.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, 'Verisure e-mails'));
+  const [label, col, bg] = st.state === 'listening' ? ['LISTENING', 'var(--accent2)', 'rgba(47,214,160,0.15)']
+    : st.state === 'error' ? ['ERROR', 'var(--danger)', 'rgba(255,91,91,0.15)']
+    : ['CONNECTING', 'var(--accent)', 'rgba(240,165,0,0.15)'];
+  const badge = vacMk('span', `background:${bg};color:${col}`, label); badge.className = 'badge'; head.appendChild(badge);
+  panel.appendChild(head);
+  if (st.error) panel.appendChild(vacMk('div', 'font-size:12px;color:var(--danger);margin-bottom:12px', '\u26a0 ' + st.error));
+
+  const grid = vacMk('div'); grid.className = 'miner-stats'; grid.style.marginBottom = '12px';
+  const add = (l, v) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v)); };
+  add('Mailbox', st.mailbox ? st.mailbox + (st.folder ? ' / ' + st.folder : '') : null);
+  add('Last mail', st.last_mail ? vacWhen(st.last_mail) : 'none yet');
+  add('Received since start', st.received_since_start);
+  add('Delivery', st.idle === true ? 'instant (push)' : st.idle === false ? 'polling' : null);
+  panel.appendChild(grid);
+
+  if (!mails.length) {
+    panel.appendChild(vacMk('div', 'font-size:12px;color:var(--muted)',
+      'No mail received yet. Trigger a Verisure notification (or send a test mail to the address): it shows up here within seconds.'));
+  }
+  mails.slice(0, 12).forEach(m => {
+    const row = vacMk('div', 'padding:9px 0;border-bottom:1px solid var(--border);cursor:pointer');
+    const top = vacMk('div', 'display:flex;gap:8px;align-items:center;flex-wrap:wrap');
+    top.appendChild(vacMk('span', 'font-family:var(--mono);font-size:11px;color:var(--muted)', vacWhen(m.received)));
+    top.appendChild(vacMk('span', 'font-size:11px;color:var(--muted)', mailSender(m)));
+    const tag = (t, c) => { const b = vacMk('span', `font-family:var(--mono);font-size:9px;padding:1px 7px;border-radius:20px;background:rgba(255,255,255,0.06);color:${c}`, t); top.appendChild(b); };
+    if (m.trusted === false) tag('UNTRUSTED SENDER', 'var(--danger)');
+    if (m.stale) tag('OLD \u2014 NO REACTION', 'var(--muted)');
+    row.appendChild(top);
+    row.appendChild(vacMk('div', 'font-size:13px;font-weight:600;margin-top:3px', m.subject || '(no subject)'));
+    if (m.reaction) row.appendChild(vacMk('div', 'font-family:var(--mono);font-size:11px;color:var(--accent2);margin-top:3px', '\u2192 ' + m.reaction));
+    const body = vacMk('div', 'margin-top:8px;display:' + (_mailOpen.has(m.uid) ? 'block' : 'none'));
+    body.appendChild(vacMk('pre', 'white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:11px;color:var(--text);background:var(--surface);border-radius:8px;padding:10px;max-height:240px;overflow:auto;margin:0',
+      m.body || '(empty)'));
+    const meta = (m.auth && (m.auth.dkim || m.auth.spf)) ? `from ${m.from_addr} \u00b7 dkim=${m.auth.dkim || '?'} spf=${m.auth.spf || '?'}` : `from ${m.from_addr}`;
+    body.appendChild(vacMk('div', 'font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:4px', meta));
+    row.appendChild(body);
+    row.addEventListener('click', () => {
+      if (_mailOpen.has(m.uid)) { _mailOpen.delete(m.uid); body.style.display = 'none'; } else { _mailOpen.add(m.uid); body.style.display = 'block'; }
+    });
+    panel.appendChild(row);
+  });
+  if (mails.some(m => m.trusted == null)) {
+    panel.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:10px',
+      'Tip: once you know the sender address Verisure uses, put it (or a part of it) in "mail.allowed_senders" in config.json. ' +
+      'Reactions that do something physical should only trust mail from that sender.'));
+  }
+  box.appendChild(panel);
 }
 
 // ── Cameras (Reolink hub via Home Assistant) ─────────────────────────────────
@@ -3459,6 +3561,47 @@ function askPin(title) {
     row.appendChild(cancel); row.appendChild(ok); box.appendChild(row); ov.appendChild(box);
     document.body.appendChild(ov); inp.focus();
   });
+}
+
+// "Are you sure?" dialog; resolves true only on an explicit click on the confirm button.
+// Cancel is the focused default, it closes on Escape / click outside, and dismisses itself after 15 s.
+function askConfirm(title, text, okLabel) {
+  return new Promise(resolve => {
+    const ov = vacMk('div', 'position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,0.8);display:flex;align-items:center;justify-content:center;padding:20px');
+    const box = vacMk('div', 'background:var(--panel);border:1px solid #ff6b6b;border-radius:14px;padding:22px;max-width:360px;width:100%');
+    box.appendChild(vacMk('div', 'font-size:16px;font-weight:700;margin-bottom:8px;color:#ff6b6b', title));
+    box.appendChild(vacMk('div', 'font-size:13px;color:var(--text);line-height:1.5;margin-bottom:18px', text));
+    const row = vacMk('div', 'display:flex;gap:10px;justify-content:flex-end');
+    let timer;
+    const done = v => { clearTimeout(timer); document.removeEventListener('keydown', onKey, true); ov.remove(); resolve(v); };
+    const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); done(false); } };
+    const cancel = vacMk('button', 'font-family:var(--mono);font-size:13px;padding:10px 20px;border-radius:8px;cursor:pointer;border:1px solid var(--border2);background:var(--surface);color:var(--text)', 'Cancel');
+    const ok = vacMk('button', 'font-family:var(--mono);font-size:13px;font-weight:700;padding:10px 20px;border-radius:8px;cursor:pointer;border:1px solid #ff6b6b;background:#d92b2b;color:#fff', okLabel);
+    cancel.type = ok.type = 'button';
+    cancel.addEventListener('click', () => done(false));
+    ok.addEventListener('click', () => done(true));
+    ov.addEventListener('click', e => { if (e.target === ov) done(false); });
+    document.addEventListener('keydown', onKey, true);
+    row.appendChild(cancel); row.appendChild(ok); box.appendChild(row); ov.appendChild(box);
+    document.body.appendChild(ov);
+    cancel.focus();
+    timer = setTimeout(() => done(false), 15000);
+  });
+}
+
+// Quiet mode: sirens + push notifications off (and back to the values they had before)
+async function camQuiet(devId, on, btn) {
+  let pin = null;
+  if (_panicOn) {                                   // the alarm is active: same PIN rule as everything else
+    pin = await askPin('Alarm active \u2014 enter the PIN to change quiet mode');
+    if (pin == null) return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '\u2026'; }
+  const r = await camCommand(devId, on ? 'quiet_on' : 'quiet_off', {pin});
+  if (r.error) alert('Quiet mode: ' + r.error);
+  else if (((r.result && r.result.errors) || []).length) alert('Some switches did not respond: ' + r.result.errors.join('; '));
+  _camSig = '';
+  await poll();
 }
 
 async function camToggle(devId, entityId, on, box) {
@@ -3636,7 +3779,22 @@ function renderCameras(devices) {
       ok ? (d.cameras || []).length + ' CAMERA' + ((d.cameras || []).length === 1 ? '' : 'S') : 'OFFLINE');
     b.className = 'badge'; head.appendChild(b);
     const ub = d.hub && camUpdateBadge(d.hub.update); if (ub) head.appendChild(ub);
+    const q = d.quiet;
+    if (ok && q && (q.entities || []).length) {
+      const qb = vacMk('button', 'margin-left:auto;font-family:var(--mono);font-size:11px;padding:5px 14px;border-radius:20px;cursor:pointer;' +
+        (q.active ? 'border:1px solid var(--accent);background:rgba(240,165,0,0.18);color:var(--accent);font-weight:700'
+                  : 'border:1px solid var(--border2);background:transparent;color:var(--text)'),
+        q.active ? '\u{1F514} End quiet mode' : '\u{1F319} Quiet mode');
+      qb.type = 'button';
+      qb.title = (q.active ? 'Put these back to their original values:\n' : 'Switch these off until you press again:\n') + q.entities.map(e => '\u2022 ' + e.label + (!q.active && e.domain === 'number' ? ' (volume ' + e.value + ' \u2192 0)' : '')).join('\n');
+      qb.addEventListener('click', () => camQuiet(d.id, !q.active, qb));
+      head.appendChild(qb);
+    }
     panel.appendChild(head);
+    if (q && q.active) {
+      panel.appendChild(vacMk('div', 'font-size:12px;color:var(--accent);background:rgba(240,165,0,0.1);border-radius:8px;padding:8px 12px;margin-bottom:12px',
+        '\u{1F319} Quiet mode: sirens and push notifications are OFF' + (q.until ? ' \u2014 restores automatically at ' + new Date(q.until).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}) : '') + '.'));
+    }
 
     if (!d.online) {
       panel.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', d.error || 'Home Assistant unreachable'));
@@ -3692,7 +3850,12 @@ async function panicPress() {
   const ids = camHubIds(); if (!ids.length) return;
   const turnOn = !_panicOn;
   let pin = null;
-  if (!turnOn) {
+  if (turnOn) {
+    const sure = await askConfirm('Sound the alarm?',
+      'The sirens and floodlights of all cameras will switch on at 100 % straight away. A PIN is needed to turn them off again.',
+      'YES, SOUND THE ALARM');
+    if (!sure) return;
+  } else {
     pin = await askPin('Enter the PIN to stop the alarm and restore the lights');
     if (pin == null) return;
   }
@@ -3853,6 +4016,6 @@ function renderHouseCosts() {
   if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
 })();
 </script>
-<script src="/static/ui-compact.js?v=6"></script>
+<script src="/static/ui-compact.js?v=10"></script>
 </body>
 </html>

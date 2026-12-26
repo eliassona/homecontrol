@@ -26,6 +26,13 @@ config.json -> automation.rules (put it LAST in the list: the dashboard takes th
   }
 
 To check which category names your system uses, open /api/devices/verisure and look at "recent_events".
+The names are long and specific (e.g. DOORWINDOW_STATE_OPENED / DOORWINDOW_STATE_CHANGE_OPENED); a category matches if
+it equals the event's category OR is part of its type. The rule's status (/api/automation/status -> alarm_panic_rule ->
+"event_types_seen") lists every category / type seen so far, so you can pick the right names.
+
+HOW TO TEST THE WHOLE CHAIN WITHOUT A REAL ALARM: set "categories": ["DOORWINDOW_STATE_OPENED"] and "dry_run": true,
+open a door, and within about one Verisure poll interval the log shows "ALARM EVENT ... DRY RUN". With dry_run false the
+cameras really sound (stop them with the PIN). Put the real alarm names back afterwards!
 """
 
 import asyncio
@@ -95,6 +102,7 @@ class AlarmPanicRule(BaseRule):
                                 error=snap.get("recent_events_error") or snap.get("error") or "Verisure not read yet")
             return
         self._status["error"] = None
+        self._status["event_types_seen"] = sorted({f"{e.get('category')} / {e.get('type')}" for e in events})[:30]
         ids = {e["id"] for e in events}
         if self._seen is None:                    # first read: everything that exists now is old news
             self._seen = ids
