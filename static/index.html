@@ -179,7 +179,7 @@
   .panic-btn.active { background: #ff1f1f; animation: panicpulse 1s infinite; }
   @keyframes panicpulse { 0% { box-shadow: 0 0 0 0 rgba(255,60,60,.75); } 100% { box-shadow: 0 0 0 12px rgba(255,60,60,0); } }
 </style>
-<link rel="stylesheet" href="/static/ui-compact.css?v=10">
+<link rel="stylesheet" href="/static/ui-compact.css?v=11">
 </head>
 <body>
 <div class="app">
@@ -3589,21 +3589,6 @@ function askConfirm(title, text, okLabel) {
   });
 }
 
-// Quiet mode: sirens + push notifications off (and back to the values they had before)
-async function camQuiet(devId, on, btn) {
-  let pin = null;
-  if (_panicOn) {                                   // the alarm is active: same PIN rule as everything else
-    pin = await askPin('Alarm active \u2014 enter the PIN to change quiet mode');
-    if (pin == null) return;
-  }
-  if (btn) { btn.disabled = true; btn.textContent = '\u2026'; }
-  const r = await camCommand(devId, on ? 'quiet_on' : 'quiet_off', {pin});
-  if (r.error) alert('Quiet mode: ' + r.error);
-  else if (((r.result && r.result.errors) || []).length) alert('Some switches did not respond: ' + r.result.errors.join('; '));
-  _camSig = '';
-  await poll();
-}
-
 async function camToggle(devId, entityId, on, box) {
   let pin = null;
   if (_panicOn) {                                   // dashboard is locked while the alarm is active
@@ -3779,23 +3764,17 @@ function renderCameras(devices) {
       ok ? (d.cameras || []).length + ' CAMERA' + ((d.cameras || []).length === 1 ? '' : 'S') : 'OFFLINE');
     b.className = 'badge'; head.appendChild(b);
     const ub = d.hub && camUpdateBadge(d.hub.update); if (ub) head.appendChild(ub);
-    const q = d.quiet;
-    if (ok && q && (q.entities || []).length) {
-      const qb = vacMk('button', 'margin-left:auto;font-family:var(--mono);font-size:11px;padding:5px 14px;border-radius:20px;cursor:pointer;' +
-        (q.active ? 'border:1px solid var(--accent);background:rgba(240,165,0,0.18);color:var(--accent);font-weight:700'
-                  : 'border:1px solid var(--border2);background:transparent;color:var(--text)'),
-        q.active ? '\u{1F514} End quiet mode' : '\u{1F319} Quiet mode');
-      qb.type = 'button';
-      qb.title = (q.active ? 'Put these back to their original values:\n' : 'Switch these off until you press again:\n') + q.entities.map(e => '\u2022 ' + e.label + (!q.active && e.domain === 'number' ? ' (volume ' + e.value + ' \u2192 0)' : '')).join('\n');
-      qb.addEventListener('click', () => camQuiet(d.id, !q.active, qb));
-      head.appendChild(qb);
+    const so = d.siren_on_event;
+    if (ok && so && so.count) {
+      const on = so.on, part = !so.on && so.any, wait = so.arming_at ? new Date(so.arming_at) : null;
+      const txt = wait ? '\u23F3 SIREN ARMS AT ' + wait.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})
+        : on ? '\u{1F50A} SIREN ON DETECTION' : part ? '\u{1F50A} SIREN ON DETECTION (PARTLY)' : '\u{1F507} SIREN ON DETECTION OFF';
+      const sb = vacMk('span', `background:rgba(255,255,255,0.06);color:${wait ? 'var(--accent)' : on ? 'var(--accent2)' : part ? 'var(--accent)' : 'var(--muted)'}`, txt);
+      sb.className = 'badge';
+      sb.title = 'The cameras\u2019 "siren on event" setting. Switched automatically by the Verisure mails "P\u00e5larmat" (on, after a short delay so you can leave) and "Avlarmat" (off).';
+      head.appendChild(sb);
     }
     panel.appendChild(head);
-    if (q && q.active) {
-      panel.appendChild(vacMk('div', 'font-size:12px;color:var(--accent);background:rgba(240,165,0,0.1);border-radius:8px;padding:8px 12px;margin-bottom:12px',
-        '\u{1F319} Quiet mode: sirens and push notifications are OFF' + (q.until ? ' \u2014 restores automatically at ' + new Date(q.until).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}) : '') + '.'));
-    }
-
     if (!d.online) {
       panel.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', d.error || 'Home Assistant unreachable'));
       grid.appendChild(panel); return;
@@ -4016,6 +3995,6 @@ function renderHouseCosts() {
   if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
 })();
 </script>
-<script src="/static/ui-compact.js?v=10"></script>
+<script src="/static/ui-compact.js?v=11"></script>
 </body>
 </html>

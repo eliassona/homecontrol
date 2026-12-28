@@ -40,15 +40,13 @@ While the alarm is active ("panic" was sent and not yet cleared) EVERY change fr
 (panic_off, set_entity) needs the PIN, so nobody can switch the siren / lights / recording off there.
 The alarm state is stored in panic_state.json (project root) and survives a restart.
 
-  quiet_on     "Quiet mode": remembers the current values, then switches OFF the siren-on-event and push-notification
-  quiet_off    switches of the cameras and sets the "Alarm volume" of the hub (and of any camera that has one) to 0;
-               quiet_off puts every one back to the value it had before.
-               Handy when you come home late. While the distress alarm is active both need the PIN.
-               Quiet mode ends by itself after "quiet_max_hours" (default 12; 0 = never) so notifications are not
-               forgotten off. The state is stored in panic_state.json and survives a restart.
+  arm_siren_on_event(delay_s)  (Python methods, used by the mail reactions: NOT reachable over HTTP)
+  set_siren_on_event(on)       switch the cameras' "siren on event" setting. When Verisure reports "Pålarmat" the
+               setting is enabled after a delay (arm_delay_seconds in the mail section, default 180 s) so you can
+               leave the house without setting it off; "Avlarmat" disables it at once and cancels a pending arming.
+               A pending arming is stored in panic_state.json and survives a restart.
 
 Optional config for it:
-  "quiet_max_hours": 12
   "panic_pin": "1234"          PIN needed to stop the alarm. Without it nothing is locked (a warning is logged).
                                5 wrong PINs in 5 minutes lock the PIN check for 60 seconds.
   "panic_duration_s": 60       how long the siren sounds (default: the camera's own default)
@@ -125,7 +123,7 @@ class ReolinkHA(BaseDevice):
 
     def __init__(self, host: str, token: str, name: str = "Reolink", hub_name: Optional[str] = None,
                  names: Optional[dict] = None, snapshot_refresh_s: int = 0, poll_interval: int = 20,
-                 panic_duration_s: Optional[int] = None, panic_pin=None, quiet_max_hours: float = 12, **_extra):
+                 panic_duration_s: Optional[int] = None, panic_pin=None, **_extra):
         super().__init__()
         self.host = host.rstrip("/")
         if not self.host.startswith("http"):
@@ -142,11 +140,10 @@ class ReolinkHA(BaseDevice):
         self._panic_lights_off: Optional[list] = None   # lights that were off before 'panic'
         self.panic_pin = str(panic_pin) if panic_pin not in (None, "") else None
         self._panic_active = False
-        self.quiet_max_hours = float(quiet_max_hours or 0)
-        self._quiet_active = False
-        self._quiet_saved: dict = {}               # entity_id -> value before quiet mode
-        self._quiet_until: Optional[float] = None
-        self._quiet_entities: list = []            # [{entity_id, label, on, kind}] of the last poll
+        self._legacy_quiet: dict = {}              # values of a quiet mode that was active when it was removed
+        self._siren_arm_at: Optional[float] = None  # a delayed arming of siren-on-event is pending until then
+        self._arm_task: Optional[asyncio.Task] = None
+        self._siren_switches: list = []            # siren-on-event switches of the cameras
         self._pin_fails: list = []
         self._lock_until = 0.0
         self._state_path = Path(__file__).parent.parent / "panic_state.json"
@@ -168,10 +165,10 @@ class ReolinkHA(BaseDevice):
             d = json.loads(self._state_path.read_text()).get(self.display_name, {})
             self._panic_active = bool(d.get("active"))
             self._panic_lights_off = d.get("lights_off")
-            q = d.get("quiet") or {}
-            self._quiet_active = bool(q.get("active"))
-            self._quiet_saved = dict(q.get("saved") or {})
-            self._quiet_until = q.get("until")
+            self._siren_arm_at = d.get("siren_arm_at")
+            q = d.get("quiet") or {}                    # quiet mode no longer exists: put its values back once
+            if q.get("active") and q.get("saved"):
+                self._legacy_quiet = dict(q["saved"])
         except Exception:
             pass
 
@@ -182,8 +179,7 @@ class ReolinkHA(BaseDevice):
             except Exception:
                 data = {}
             data[self.display_name] = {"active": self._panic_active, "lights_off": self._panic_lights_off,
-                                       "quiet": {"active": self._quiet_active, "saved": self._quiet_saved,
-                                                 "until": self._quiet_until}}
+                                       "siren_arm_at": self._siren_arm_at}
             self._state_path.write_text(json.dumps(data, indent=2))
         except Exception as e:
             log.warning("could not save panic state: %s", e)
@@ -260,7 +256,7 @@ class ReolinkHA(BaseDevice):
 
     def _read_device(self, dev: dict, by_id: dict) -> dict:
         slug = _slug(dev["name"])
-        out = {"detections": [], "toggles": [], "cam_entities": [], "sirens": [], "panic_lights": [], "quiet": [], "wifi": None, "storage": [], "update": None,
+        out = {"detections": [], "toggles": [], "cam_entities": [], "sirens": [], "panic_lights": [], "siren_switches": [], "wifi": None, "storage": [], "update": None,
                "battery_pct": None, "battery_state": None, "battery_temp": None, "sleeping": None}
         discovered = []
         any_ok = False
@@ -304,17 +300,11 @@ class ReolinkHA(BaseDevice):
                                            "unit": a.get("unit_of_measurement") or ""})
             elif dom == "siren":
                 out["sirens"].append({"entity_id": eid, "on": state == "on"})
-            elif dom == "number" and ok and "alarm" in rest and "volume" in rest:
-                v = _num(state)
-                if v is not None:                       # e.g. the hub's "Alarm volume": loudness of its built-in alarm
-                    out["quiet"].append({"entity_id": eid, "label": fname, "domain": "number", "value": v,
-                                         "on": v > 0, "kind": "siren"})
             elif dom in ("switch", "light"):
                 if dom == "light" and not _tok(rest, "led") and "status" not in rest:
                     out["panic_lights"].append(eid)      # floodlight / spotlight, not the status LED
-                if dom == "switch" and ok and ("siren" in rest or "buzzer" in rest or "push" in rest):
-                    out["quiet"].append({"entity_id": eid, "label": fname, "domain": "switch", "value": state == "on",
-                                         "on": state == "on", "kind": "push" if "push" in rest else "siren"})
+                if dom == "switch" and ok and ("siren" in rest or "buzzer" in rest):
+                    out["siren_switches"].append({"entity_id": eid, "on": state == "on"})   # "siren on event"
                 featured = dom == "light" or (_tok(rest, "record") and "audio" not in rest) \
                     or "privacy" in rest or "push_notifications" in rest
                 out["toggles"].append({"entity_id": eid, "label": label, "domain": dom,
@@ -396,7 +386,7 @@ class ReolinkHA(BaseDevice):
 
         now = datetime.now(timezone.utc)
         cameras, cam_map, controllable, used = [], {}, set(), set()
-        sirens, plights, light_on, quiet = [], [], {}, []
+        sirens, plights, light_on, siren_cam = [], [], {}, []
         for dev, r in cams_read:
             cid = _slug(dev["name"]) or dev["id"][:8]
             while cid in used:
@@ -409,7 +399,7 @@ class ReolinkHA(BaseDevice):
             controllable |= {t["entity_id"] for t in r["toggles"]}
             sirens += [x["entity_id"] for x in r["sirens"]]
             plights += r["panic_lights"]
-            quiet += r["quiet"]
+            siren_cam += r["siren_switches"]
             light_on.update({t["entity_id"]: t["on"] for t in r["toggles"] if t["domain"] == "light"})
 
             events, last = {}, None
@@ -448,7 +438,6 @@ class ReolinkHA(BaseDevice):
         if struct["hub"]:
             h = struct["hub"]
             r = self._read_device(h, by_id)
-            quiet += r["quiet"]
             controllable |= {t["entity_id"] for t in r["toggles"]}
             self._controllable = controllable
             hub = {"name": self.names.get(h["name"].lower(), h["name"]), "model": h.get("model"),
@@ -456,19 +445,14 @@ class ReolinkHA(BaseDevice):
                    "storage": r["storage"], "wifi": r["wifi"], "update": r["update"],
                    "toggles": r["toggles"], "discovered": r["discovered"][:100]}
 
-        self._quiet_entities = quiet
-        if self._quiet_active and self._quiet_until and time.time() > self._quiet_until:
-            try:
-                await self._quiet(False, auto=True)
-                log.warning("Quiet mode ended automatically after %g h", self.quiet_max_hours)
-            except Exception as e:
-                log.warning("automatic end of quiet mode failed (will retry): %s", e)
-        until = datetime.fromtimestamp(self._quiet_until).isoformat(timespec="minutes") if self._quiet_until else None
+        self._siren_switches = [e["entity_id"] for e in siren_cam]
+        if self._legacy_quiet:
+            await self._restore_legacy_quiet()
+        arming = datetime.fromtimestamp(self._siren_arm_at).isoformat(timespec="seconds") if self._siren_arm_at else None
 
         return {"name": self.display_name, "hub": hub, "cameras": cameras,
-                "quiet": {"active": self._quiet_active, "until": until, "hours": self.quiet_max_hours,
-                          "entities": [{"label": e["label"], "on": e["on"], "kind": e["kind"], "domain": e["domain"],
-                                        "value": e["value"]} for e in quiet]},
+                "siren_on_event": {"count": len(siren_cam), "on": bool(siren_cam) and all(e["on"] for e in siren_cam),
+                                   "any": any(e["on"] for e in siren_cam), "arming_at": arming},
                 "snapshot_refresh_s": self.snapshot_refresh_s,
                 "panic": {"sirens": len(sirens), "lights": len(plights), "active": self._panic_active,
                           "pin_required": bool(self.panic_pin)}}
@@ -532,64 +516,110 @@ class ReolinkHA(BaseDevice):
         self._last_snapshot.setdefault("panic", {})["active"] = on      # visible on the dashboard immediately
         return {"ok": True, "sent": len(calls) - len(errors), "errors": errors}
 
-    @staticmethod
-    def _quiet_call(eid: str, v):
-        """(path, data) that sets a quiet-mode entity to value v (bool for switches, a number for volumes)."""
-        if eid.startswith("number."):
-            return "/api/services/number/set_value", {"entity_id": eid, "value": v}
-        return "/api/services/switch/" + ("turn_on" if v else "turn_off"), {"entity_id": eid}
+    async def _restore_legacy_quiet(self):
+        """Quiet mode was removed. If it was active, put its switches / volumes back to what they were (once)."""
+        saved, self._legacy_quiet = self._legacy_quiet, {}
+        loop = asyncio.get_event_loop()
+        calls = []
+        for eid, v in saved.items():
+            if eid.startswith("number."):
+                calls.append(("/api/services/number/set_value", {"entity_id": eid, "value": v}))
+            else:
+                calls.append(("/api/services/switch/" + ("turn_on" if v else "turn_off"), {"entity_id": eid}))
+        results = await asyncio.gather(*[loop.run_in_executor(None, _ha_request, self.host, self.token, path, "POST", data)
+                                         for path, data in calls], return_exceptions=True)
+        log.warning("Quiet mode was active when it was removed: restored %d value(s), %d error(s)",
+                    len(calls) - sum(isinstance(r, Exception) for r in results), sum(isinstance(r, Exception) for r in results))
+        self._save_panic_state()                        # writes the state without the quiet section
 
-    async def _quiet(self, on: bool, pin=None, auto: bool = False) -> dict:
-        """Quiet mode: siren-on-event / push notifications off, alarm volumes to 0 (and back to the remembered values)."""
-        if self._panic_active and not auto:
-            self._check_pin(pin)                      # an intruder must not be able to silence the alerts
-        cur = {e["entity_id"]: e for e in self._quiet_entities}
-        if on:
-            if self._quiet_active:
-                return {"ok": True, "already": True}
-            if not cur:
-                raise LookupError("No siren-on-event / push-notification switches or alarm volumes found on the "
-                                  "cameras or hub (are they enabled in Home Assistant?)")
-            self._quiet_saved = {eid: e["value"] for eid, e in cur.items() if e["value"] is not None}
-            calls = [(eid, 0.0 if eid.startswith("number.") else False) for eid, v in self._quiet_saved.items() if v]
-        else:
-            if not self._quiet_active:
-                return {"ok": True, "already": True}
-            calls = [(eid, v) for eid, v in self._quiet_saved.items() if cur.get(eid, {}).get("value") != v]
+    # ── siren-on-event (Verisure armed / disarmed) ───────────────────────────
+
+    async def start(self):
+        await super().start()
+        if self._siren_arm_at:                          # a delayed arming was pending when HomeControl stopped
+            if time.time() - self._siren_arm_at > 1800:
+                log.warning("pending siren arming is more than 30 min overdue — dropped")
+                self._siren_arm_at = None
+                self._save_panic_state()
+            else:
+                log.info("resuming pending siren arming (due %s)", datetime.fromtimestamp(self._siren_arm_at))
+                self._arm_task = asyncio.create_task(self._arm_after())
+
+    def _cancel_arm(self) -> bool:
+        pending = self._siren_arm_at is not None
+        if self._arm_task and not self._arm_task.done() and self._arm_task is not asyncio.current_task():
+            self._arm_task.cancel()
+        self._arm_task, self._siren_arm_at = None, None
+        if pending:
+            self._save_panic_state()
+        return pending
+
+    async def _arm_after(self):
+        """Wait until the arming is due, then enable siren-on-event (retries a few times if Home Assistant fails)."""
+        try:
+            await asyncio.sleep(max(0.0, (self._siren_arm_at or 0) - time.time()))
+            for attempt in range(5):
+                try:
+                    await self._set_siren(True)
+                    log.warning("Siren on cameras ENABLED (delayed arming)")
+                    break
+                except Exception as e:
+                    log.warning("delayed siren arming failed (attempt %d): %s", attempt + 1, e)
+                    await asyncio.sleep(30)
+            self._siren_arm_at = None
+            self._save_panic_state()
+        except asyncio.CancelledError:
+            pass
+
+    async def arm_siren_on_event(self, delay_s: float) -> dict:
+        """Enable siren-on-event after delay_s seconds (0 = now). A second call while one is pending keeps the first."""
+        if not self._siren_switches:
+            raise LookupError("No siren-on-event switches found on the cameras (are they enabled in Home Assistant?)")
+        snap = self._last_snapshot.get("siren_on_event") or {}
+        if snap.get("on"):
+            self._cancel_arm()
+            return {"ok": True, "already": True}
+        if delay_s <= 0:
+            self._cancel_arm()
+            return {"ok": True, **await self._set_siren(True)}
+        if self._siren_arm_at and self._arm_task and not self._arm_task.done():
+            return {"ok": True, "pending": True, "existing": True,
+                    "at": datetime.fromtimestamp(self._siren_arm_at).isoformat(timespec="seconds")}
+        self._siren_arm_at = time.time() + delay_s
+        self._save_panic_state()
+        self._arm_task = asyncio.create_task(self._arm_after())
+        self._last_snapshot.setdefault("siren_on_event", {})["arming_at"] = \
+            datetime.fromtimestamp(self._siren_arm_at).isoformat(timespec="seconds")
+        log.warning("Siren on cameras will be enabled in %d s", delay_s)
+        return {"ok": True, "pending": True, "delay": delay_s,
+                "at": datetime.fromtimestamp(self._siren_arm_at).isoformat(timespec="seconds")}
+
+    async def set_siren_on_event(self, on: bool) -> dict:
+        """Switch siren-on-event of every camera now (also cancels a pending delayed arming)."""
+        cancelled = self._cancel_arm()
+        res = await self._set_siren(on)
+        return {**res, "cancelled_pending": cancelled}
+
+    async def _set_siren(self, on: bool) -> dict:
+        eids = list(self._siren_switches)
+        if not eids:
+            raise LookupError("No siren-on-event switches found on the cameras (are they enabled in Home Assistant?)")
         loop = asyncio.get_event_loop()
         results = await asyncio.gather(
-            *[loop.run_in_executor(None, _ha_request, self.host, self.token, *self._quiet_call(eid, v)[:1], "POST",
-                                   self._quiet_call(eid, v)[1])
-              for eid, v in calls], return_exceptions=True)
+            *[loop.run_in_executor(None, _ha_request, self.host, self.token,
+                                   "/api/services/switch/" + ("turn_on" if on else "turn_off"), "POST", {"entity_id": e})
+              for e in eids], return_exceptions=True)
         errors = [str(r) for r in results if isinstance(r, Exception)]
-        log.warning("QUIET %s: %d entity(ies), %d error(s)", "ON" if on else "OFF", len(calls), len(errors))
-        if calls and len(errors) == len(calls):
-            if on:
-                self._quiet_saved = {}
+        log.warning("SIREN ON EVENT %s: %d switch(es), %d error(s)", "ON" if on else "OFF", len(eids), len(errors))
+        if len(errors) == len(eids):
             raise ConnectionError("; ".join(errors))
-        failed = {eid for (eid, _), r in zip(calls, results) if isinstance(r, Exception)}
-        for (eid, v), r in zip(calls, results):
-            if not isinstance(r, Exception) and eid in cur:
-                cur[eid]["value"], cur[eid]["on"] = v, bool(v)
-        if on:
-            self._quiet_active = True
-            self._quiet_until = time.time() + self.quiet_max_hours * 3600 if self.quiet_max_hours else None
-        else:
-            self._quiet_saved = {k: v for k, v in self._quiet_saved.items() if k in failed}   # retry only what failed
-            if not self._quiet_saved:
-                self._quiet_active, self._quiet_until = False, None
-        self._save_panic_state()
-        q = self._last_snapshot.setdefault("quiet", {})
-        q["active"] = self._quiet_active
-        q["until"] = datetime.fromtimestamp(self._quiet_until).isoformat(timespec="minutes") if self._quiet_until else None
-        return {"ok": True, "changed": len(calls) - len(errors), "errors": errors}
+        snap = self._last_snapshot.get("siren_on_event")
+        if snap is not None:
+            snap["on"], snap["any"], snap["arming_at"] = bool(on) and not errors, bool(on), None
+        return {"sent": len(eids) - len(errors), "total": len(eids), "errors": errors}
 
     async def command(self, cmd: str, params: dict) -> dict:
         params = params or {}
-        if cmd == "quiet_on":
-            return await self._quiet(True, params.get("pin"))
-        if cmd == "quiet_off":
-            return await self._quiet(False, params.get("pin"))
         if cmd == "panic":
             return await self._panic(True)
         if cmd == "panic_off":

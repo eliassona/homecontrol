@@ -205,15 +205,13 @@
         if (act.length) subs.push(act.map(x => x.name).join(', '));
         else if (lastEv) { const mins = Math.round((Date.now() - new Date(lastEv.at).getTime()) / 60000);
           subs.push('last: ' + lastEv.label.toLowerCase() + ' ' + (mins < 60 ? mins + ' min ago' : Math.floor(mins / 60) + ' h ago')); }
+        const so = hub.siren_on_event;
+        if (so && so.count) subs.push(so.arming_at ? 'siren arms ' + new Date(so.arming_at).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : so.on ? 'siren armed' : 'siren off');
         if (bats.length) subs.push('battery ≥ ' + Math.round(Math.min(...bats)) + '%');
         M['cameras-section'] = {
           v: act.length ? act.flatMap(x => x.active).filter((x, i, a) => a.indexOf(x) === i).join(' · ') : off.length ? off.length + ' offline' : 'Quiet',
           sub: subs.join(' · ') || cams.length + ' cameras',
           t: act.length ? 'bad' : off.length || (bats.length && Math.min(...bats) < 20) ? 'warn' : 'good'};
-        if (hub.quiet && hub.quiet.active) {                      // notifications are switched off: make that visible
-          M['cameras-section'].sub = 'QUIET MODE (no sirens / push)' + (M['cameras-section'].sub ? ' · ' + M['cameras-section'].sub : '');
-          if (M['cameras-section'].t === 'good') M['cameras-section'].t = 'warn';
-        }
       }
     }
     if (hubs.some(h => h.panic && h.panic.active))
