@@ -22,8 +22,13 @@ Living room feedback (optional, "room_sensor": "living_room_sensor"):
   - guard-rails (use the actual room temperature): a price setback is skipped if the room is already more than
     room_floor_below_base below comfort, and pre-heating is skipped if the room is already more than
     room_ceiling_above_base above comfort.
-  - if the sensor has no fresh reading (older than sensor_max_age_minutes) the last trim is kept and the rule falls back
-    to price-only control.
+  - battery sensors report seldom (only when the temperature changes by a threshold, plus a heartbeat): the rule
+    * learns how long the sensor is usually quiet and does not call it offline just because the room is stable:
+      a reading counts as current for max(sensor_max_age_minutes, 1.5 x the longest quiet gap seen), at most
+      sensor_max_age_cap_hours
+    * moves the trim at most ONE step per fresh reading, and only from a reading taken at least trim_interval_minutes
+      after the last set point / trim change, so it never keeps stepping on the same old value
+    * if there is no current reading the last trim is kept and the rule falls back to price-only control.
 
 Protections (the MELCloud cloud is slow and rate limited):
   - at most one change per min_change_minutes (default 30)
@@ -56,10 +61,11 @@ config.json -> automation.rules (put it AFTER the miner rule: the dashboard trea
     "max_trim": 2.0,
     "trim_interval_minutes": 60,
     "trim_settle_minutes": 60,
-    "trim_deadband": 0.3,
+    "trim_deadband": 0.5,
     "room_floor_below_base": 1.5,
     "room_ceiling_above_base": 1.0,
-    "sensor_max_age_minutes": 180
+    "sensor_max_age_minutes": 720,
+    "sensor_max_age_cap_hours": 24
   }
 """
 
@@ -106,10 +112,12 @@ class HeatPumpPriceRule(BaseRule):
         self.max_trim = float(cfg.get("max_trim", 2.0))
         self.trim_interval_s = float(cfg.get("trim_interval_minutes", 60)) * 60
         self.trim_settle_s = float(cfg.get("trim_settle_minutes", 60)) * 60
-        self.trim_deadband = float(cfg.get("trim_deadband", 0.3))
+        self.trim_deadband = float(cfg.get("trim_deadband", 0.5))
         self.floor_below = float(cfg.get("room_floor_below_base", 1.5))
         self.ceiling_above = float(cfg.get("room_ceiling_above_base", 1.0))
-        self.sensor_max_age_s = float(cfg.get("sensor_max_age_minutes", 180)) * 60
+        self.sensor_max_age_s = float(cfg.get("sensor_max_age_minutes", 720)) * 60
+        self.sensor_cap_s = max(float(cfg.get("sensor_max_age_cap_hours", 24)) * 3600, self.sensor_max_age_s)
+        self._room_seen: list = []                 # timestamps of the distinct sensor readings we have observed
         self._path = Path(__file__).parent.parent / "heatpump_state.json"
         saved = self._load()
         self.enabled: bool = bool(saved.get("enabled", cfg.get("enabled", True)))
@@ -199,31 +207,41 @@ class HeatPumpPriceRule(BaseRule):
             out.append((slots[i], p, self._offset_for(p)))
         return out
 
+    def _max_age(self) -> float:
+        """How old a reading may be and still count: the configured age, or 1.5 x the longest quiet gap seen (capped)."""
+        gaps = [b - a for a, b in zip(self._room_seen, self._room_seen[1:])]
+        limit = max(self.sensor_max_age_s, 1.5 * max(gaps)) if gaps else self.sensor_max_age_s
+        return min(limit, self.sensor_cap_s)
+
     def _room(self, now: float):
-        """(temperature, None) from a fresh room sensor reading, else (None, reason)."""
+        """(temperature, None, reading time) from a current room sensor reading, else (None, reason, reading time)."""
         if not self.room_id:
-            return None, "not configured"
+            return None, "not configured", None
         dev = self.registry.get(self.room_id)
         if not dev:
-            return None, f"device '{self.room_id}' not found"
+            return None, f"device '{self.room_id}' not found", None
         snap = dev.cached_snapshot()
         t = snap.get("temperature", snap.get("temperature_c"))
         if t is None:
-            return None, "no reading yet"
+            return None, "no reading yet", None
+        ts = None
         seen = snap.get("last_seen")
         if seen:
             try:
-                dt = datetime.fromisoformat(str(seen).replace("Z", "+00:00"))
-                age = now - dt.timestamp()
-                if age > self.sensor_max_age_s:
-                    return None, f"last reading {age / 60:.0f} min old"
+                ts = datetime.fromisoformat(str(seen).replace("Z", "+00:00")).timestamp()
             except ValueError:
-                pass
+                ts = None
+        if ts is not None:
+            if not self._room_seen or ts > self._room_seen[-1]:      # a new reading: remember when it came
+                self._room_seen = (self._room_seen + [ts])[-12:]
+            age = now - ts
+            if age > self._max_age():
+                return None, f"last reading {age / 60:.0f} min old", ts
         elif snap.get("stale"):
-            return None, "stale"
-        return float(t), None
+            return None, "stale", None
+        return float(t), None, ts
 
-    def _learn_trim(self, now: float, raw_off: float, room: float):
+    def _learn_trim(self, now: float, raw_off: float, room: float, room_ts: Optional[float]):
         """Slowly move the trim so the living room reaches the comfort temperature (neutral price periods only)."""
         if raw_off != 0:
             self._neutral_since = None
@@ -233,7 +251,9 @@ class HeatPumpPriceRule(BaseRule):
             return
         if now - self._neutral_since < self.trim_settle_s:
             return
-        if now - max(self._last_trim_ts, self._last_change_ts) < self.trim_interval_s:
+        # the reading must have been taken after the last change had time to take effect: this also means one step
+        # per fresh reading (a sensor without a timestamp falls back to the plain time interval)
+        if (room_ts if room_ts is not None else now) < max(self._last_trim_ts, self._last_change_ts) + self.trim_interval_s:
             return
         err = self.base - room
         if abs(err) < self.trim_deadband:
@@ -290,8 +310,11 @@ class HeatPumpPriceRule(BaseRule):
         st["rank_pct"] = round(cur[1] * 100) if cur else None
         st["offset"] = cur[2] if cur else None
         st["target_now"], st["current_temp"] = target, hp.get("current_temp_c")
-        room, room_note = self._room(now)
-        st.update(room_temp=room, room_note=room_note, trim=self.trim if self.room_id else None)
+        room, room_note, room_ts = self._room(now)
+        gaps = [b - a for a, b in zip(self._room_seen, self._room_seen[1:])]
+        st.update(room_temp=room, room_note=room_note, trim=self.trim if self.room_id else None,
+                  room_age_min=round((now - room_ts) / 60) if room_ts else None,
+                  room_longest_gap_min=round(max(gaps) / 60) if gaps else None)
 
         if not self.enabled:
             if force and self.base is not None and target is not None and abs(target - self.base) >= 0.25:
@@ -337,7 +360,7 @@ class HeatPumpPriceRule(BaseRule):
                 off, guard = 0.0, f"living room {room:.1f} °C is below {lo:.1f} — price setback skipped"
             elif off > 0 and room > hi:
                 off, guard = 0.0, f"living room {room:.1f} °C is above {hi:.1f} — no pre-heating"
-            self._learn_trim(now, raw_off, room)
+            self._learn_trim(now, raw_off, room, room_ts)
         else:
             self._neutral_since = None
         desired = self._quantize(self.base + off + self.trim, hp)

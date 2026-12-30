@@ -23,7 +23,7 @@
   const soon = $('sec-soon'); if (soon) soon.remove();
 
   // id, title, order on the page (most important first)
-  const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['heatpump-section', 'Heating', 4], ['sec-weather', 'Outside', 6],
+  const SECS = [['sec-power', 'Power', 1], ['sec-price', 'Electricity', 2], ['sec-tesla', 'Tesla', 3], ['heatpump-section', 'Heating', 4], ['tuya-section', 'Tuya', 5], ['sec-weather', 'Outside', 6],
     ['verisure-section', 'Alarm', 7], ['cameras-section', 'Cameras', 8], ['laundry-section', 'Laundry', 9], ['appliances-section', 'Kitchen', 10],
     ['vacuum-section', 'Robot vacuum', 11], ['lights-section', 'Lights', 12], ['room-sensors-section', 'Rooms', 13],
     ['sec-automation', 'Automation', 14], ['sec-miner', 'Miner', 15], ['markets-section', 'Bitcoin', 16], ['mail-section', 'Mail', 17]];
@@ -178,6 +178,16 @@
     if (v && v.online) {
       const lbl = {ARMED_AWAY: 'Armed away', ARMED_HOME: 'Armed home', DISARMED: 'Disarmed'}[v.alarm_state] || v.alarm_state;
       M['verisure-section'] = {v: lbl, sub: v.open_doors > 0 ? v.open_doors + ' open' : 'all closed', t: v.open_doors > 0 ? 'bad' : 'good'};
+    }
+    const tuya = vals(d, x => x.device_type === 'tuya');
+    if (tuya.length) {
+      const t = tuya[0], plugs = t.timed_plugs || [], lights = t.motion_lights || [];
+      const on = plugs.filter(p => p.on), subs = [];
+      lights.forEach(l => { if (l.light_on) subs.push(l.name + ' light on'); else if (l.motion) subs.push(l.name + ': motion'); });
+      const left = p => { if (!p.off_at) return ''; const m = Math.max(0, Math.ceil((new Date(p.off_at) - Date.now()) / 60000)); return ' ' + (m >= 60 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min' : m + ' min'); };
+      M['tuya-section'] = {v: on.length ? on.map(p => p.name + left(p)).join(' · ') : (plugs.length ? plugs.map(p => p.name).join(' · ') + ' off' : '—'),
+        sub: subs.join(' · '), t: on.length ? 'warn' : ''};
+      if (!t.online) M['tuya-section'] = {v: 'Offline', sub: '', t: 'bad'};
     }
     const hps = vals(d, x => x.device_type === 'heatpump');
     if (hps.length) {

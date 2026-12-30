@@ -179,7 +179,7 @@
   .panic-btn.active { background: #ff1f1f; animation: panicpulse 1s infinite; }
   @keyframes panicpulse { 0% { box-shadow: 0 0 0 0 rgba(255,60,60,.75); } 100% { box-shadow: 0 0 0 12px rgba(255,60,60,0); } }
 </style>
-<link rel="stylesheet" href="/static/ui-compact.css?v=11">
+<link rel="stylesheet" href="/static/ui-compact.css?v=12">
 </head>
 <body>
 <div class="app">
@@ -746,6 +746,12 @@
     <div id="heatpump-section" style="display:none">
       <div class="section-label">Heating</div>
       <div id="heatpump-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px"></div>
+    </div>
+
+    <!-- Tuya devices via Home Assistant: timed plug (Torkskåp) and motion-controlled light -->
+    <div id="tuya-section" style="display:none">
+      <div class="section-label">Tuya</div>
+      <div id="tuya-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:14px"></div>
     </div>
 
     <!-- Cameras (Reolink hub via Home Assistant) -->
@@ -2812,6 +2818,7 @@ async function poll() {
     renderLaundry(devices);
     renderCameras(devices);
     renderHeatPumps(devices);
+    renderTuya(devices);
     loadMail();
     loadLaundryCosts(devices);
     renderRoomSensors(devices);
@@ -3292,7 +3299,8 @@ function heatPumpCard(d, a) {
   const add = (l, v, c) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, c)); };
   add('Mode', mode ? mode.replace(/_/g, ' ') : null);
   if (a.room_configured) {
-    add('Living room', roomT != null ? roomT.toFixed(1) + ' \u00b0C' : 'no data' + (a.room_note ? ' (' + a.room_note + ')' : ''), roomT == null ? 'var(--accent)' : null);
+    const ageTxt = m => m == null ? '' : m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+    add('Living room', roomT != null ? roomT.toFixed(1) + ' \u00b0C' + (a.room_age_min > 30 ? ' \u00b7 reading ' + ageTxt(a.room_age_min) + ' old' : '') : 'no data' + (a.room_note ? ' (' + a.room_note + ')' : ''), roomT == null ? 'var(--accent)' : null);
     if (a.trim != null) add('Room trim', (a.trim > 0 ? '+' : '') + a.trim + ' \u00b0C');
   }
   if (a.offset != null && a.enabled) add('Price adjustment', (a.offset > 0 ? '+' : '') + a.offset + ' \u00b0C', a.offset > 0 ? 'var(--accent2)' : a.offset < 0 ? 'var(--danger)' : null);
@@ -3477,6 +3485,149 @@ function renderMail(d) {
       'Reactions that do something physical should only trust mail from that sender.'));
   }
   box.appendChild(panel);
+}
+
+// ── Tuya: plug that always runs on a timer (Torkskåp) and motion-controlled light ──
+let _tuyaSig = '';
+
+async function tuyaCmd(devId, command, params) {
+  const r = await camCommand(devId, command, params);
+  if (r.error) alert('Tuya: ' + r.error);
+  _tuyaSig = '';
+  await poll();
+}
+
+function durLabel(min) { return min % 60 === 0 ? (min / 60) + ' h' : min + ' min'; }
+function leftLabel(sec) {
+  const m = Math.max(0, Math.ceil(sec / 60));
+  return m >= 60 ? [Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'), 'h left'] : [String(m), 'min left'];
+}
+const hhmm = iso => new Date(iso).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+
+function tuyaBtn(text, onclick, danger, active) {
+  const b = vacMk('button', 'font-family:var(--mono);font-size:12px;padding:6px 14px;border-radius:20px;cursor:pointer;' +
+    (danger ? 'border:1px solid #ff6b6b;background:rgba(255,91,91,0.15);color:#ff6b6b'
+            : active ? 'border:1px solid var(--accent2);background:rgba(47,214,160,0.18);color:var(--accent2)'
+                     : 'border:1px solid var(--border2);background:transparent;color:var(--text)'), text);
+  b.type = 'button'; b.addEventListener('click', onclick);
+  return b;
+}
+
+function tuyaDetails(list, id, open) {
+  const det = vacMk('details', 'margin-top:12px'); det.dataset.vid = id; if (open.has(id)) det.open = true;
+  det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', `All values from Home Assistant (${list.length})`));
+  const box = vacMk('div', 'max-height:200px;overflow:auto;margin-top:8px'); box.dataset.sv = id;
+  list.forEach(x => {
+    const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+    r.title = x.entity_id;
+    r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+    r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+    box.appendChild(r);
+  });
+  det.appendChild(box);
+  return det;
+}
+
+function plugCard(devId, p, open) {
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, p.name));
+  const [label, col, bg] = !p.available ? ['OFFLINE', 'var(--danger)', 'rgba(255,91,91,0.15)']
+    : p.on ? ['ON \u00b7 TIMER', 'var(--accent)', 'rgba(240,165,0,0.15)'] : ['OFF', 'var(--muted)', 'rgba(255,255,255,0.06)'];
+  const badge = vacMk('span', `background:${bg};color:${col}`, label); badge.className = 'badge'; head.appendChild(badge);
+  card.appendChild(head);
+
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const running = p.on && p.off_at;
+  const left = running ? leftLabel((new Date(p.off_at) - Date.now()) / 1000) : null;
+  const big = vacMk('span', null, left ? left[0] : p.on ? '\u2014' : 'Off'); big.className = 'hashrate-big';
+  big.style.color = running ? 'var(--accent)' : 'var(--muted)'; row.appendChild(big);
+  if (left) { const u = vacMk('span', null, left[1]); u.className = 'hashrate-unit'; row.appendChild(u); }
+  const sub = running ? 'switches off at ' + hhmm(p.off_at) + (p.adopted ? ' \u00b7 default timer (it was switched on elsewhere)' : '') : '';
+  const lbl = vacMk('span', 'margin-left:10px', sub); lbl.className = 'hashrate-label'; row.appendChild(lbl);
+  card.appendChild(row);
+
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (l, v, c) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, c)); };
+  if (p.power_w != null) add('Power', (p.power_w >= 1000 ? (p.power_w / 1000).toFixed(2) + ' kW' : Math.round(p.power_w) + ' W'), p.power_w > 5 ? 'var(--accent)' : null);
+  if (p.current_a != null) add('Current', p.current_a.toFixed(2) + ' A');
+  if (p.voltage_v != null) add('Voltage', Math.round(p.voltage_v) + ' V');
+  if (p.energy_kwh != null) add('Energy', p.energy_kwh.toFixed(2) + ' kWh');
+  card.appendChild(grid);
+
+  const btns = vacMk('div', 'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px');
+  (p.presets || []).forEach(m => btns.appendChild(tuyaBtn(durLabel(m), () => tuyaCmd(devId, 'timer_start', {plug: p.id, minutes: m}),
+    false, running && !p.adopted && p.minutes === m)));
+  if (running) btns.appendChild(tuyaBtn('+30 min', () => tuyaCmd(devId, 'timer_extend', {plug: p.id, minutes: 30})));
+  if (p.on) btns.appendChild(tuyaBtn('Turn off', () => tuyaCmd(devId, 'timer_off', {plug: p.id}), true));
+  card.appendChild(btns);
+  card.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:10px',
+    `Always on a timer: pick a duration to switch it on. If it is switched on in any other way (Tuya app, button on the plug) a ${durLabel(p.default_minutes)} timer is added at once. Longest timer: ${durLabel(p.max_minutes)}.`));
+  if ((p.discovered || []).length) card.appendChild(tuyaDetails(p.discovered, devId + ':' + p.id, open));
+  return card;
+}
+
+function lightCard(devId, l, ws, open) {
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, l.name));
+  const [label, col, bg] = !l.available ? ['OFFLINE', 'var(--danger)', 'rgba(255,91,91,0.15)']
+    : l.motion ? ['MOTION', 'var(--accent)', 'rgba(240,165,0,0.15)'] : ['NO MOTION', 'var(--muted)', 'rgba(255,255,255,0.06)'];
+  const badge = vacMk('span', `background:${bg};color:${col}`, label); badge.className = 'badge'; head.appendChild(badge);
+  card.appendChild(head);
+
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const big = vacMk('span', null, l.light_on == null ? '\u2014' : l.light_on ? 'Light on' : 'Light off'); big.className = 'hashrate-big';
+  big.style.fontSize = '30px'; big.style.color = l.light_on ? 'var(--accent)' : 'var(--muted)'; row.appendChild(big);
+  let sub = '';
+  if (!l.auto) sub = 'motion automation is off';
+  else if (l.light_on && l.off_at) sub = 'switches off at ' + hhmm(l.off_at);
+  else if (l.light_on && l.motion) sub = 'stays on while there is motion';
+  else if (l.light_on && !l.owned) sub = 'switched on by hand \u2014 left alone';
+  const lbl = vacMk('span', 'margin-left:10px', sub); lbl.className = 'hashrate-label'; row.appendChild(lbl);
+  card.appendChild(row);
+
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (v1, v2, c) => { if (v2 != null && v2 !== '') grid.appendChild(vacStat(v1, v2, c)); };
+  add('Stays on after motion', durLabel(Math.round(l.hold_minutes)));
+  if ((l.lights || []).length > 1) add('Switches together', l.lights.map(x => x.name.replace(/^Light\s+/i, '') + (x.on ? ' (on)' : '')).join(', '));
+  if (l.battery_pct != null) add('Sensor battery', Math.round(l.battery_pct) + '%', l.battery_pct < 20 ? 'var(--danger)' : l.battery_pct < 40 ? 'var(--accent)' : null);
+  if (l.power_w != null) add('Light power', Math.round(l.power_w) + ' W');
+  card.appendChild(grid);
+
+  const ctl = vacMk('div', 'display:flex;align-items:center;gap:10px;margin-top:14px');
+  const wrap = vacMk('label', 'display:flex;align-items:center;gap:8px');
+  wrap.appendChild(vacMk('span', 'font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase', 'Motion automation'));
+  const sw = vacMk('label'); sw.className = 'toggle'; sw.style.margin = '0';
+  const inp = document.createElement('input'); inp.type = 'checkbox'; inp.checked = !!l.auto;
+  inp.addEventListener('change', () => tuyaCmd(devId, 'motion_auto', {light: l.id, enabled: inp.checked}));
+  sw.appendChild(inp); const sl = vacMk('span'); sl.className = 'toggle-slider'; sw.appendChild(sl);
+  wrap.appendChild(sw); ctl.appendChild(wrap); card.appendChild(ctl);
+  if (!ws) card.appendChild(vacMk('div', 'font-size:11px;color:var(--accent);margin-top:10px',
+    '\u26a0 The live connection to Home Assistant is down: motion is only noticed at the next poll (every 30 s by default), so the light reacts slowly until it is back.'));
+  if ((l.discovered || []).length) card.appendChild(tuyaDetails(l.discovered, devId + ':' + l.id, open));
+  return card;
+}
+
+function renderTuya(devices) {
+  const section = el('tuya-section'), grid = el('tuya-grid');
+  const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'tuya').map(([id, d]) => ({id, ...d}));
+  if (!items.length) { section.style.display = 'none'; return; }
+  section.style.display = '';
+  const sig = JSON.stringify([items.map(({timestamp, ...r}) => r), Math.floor(Date.now() / 60000)]);
+  if (sig === _tuyaSig && grid.children.length) return;       // nothing changed: keep scroll positions
+  _tuyaSig = sig;
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  const sv = {}; grid.querySelectorAll('[data-sv]').forEach(n => { sv[n.dataset.sv] = n.scrollTop; });
+  const mainEl = document.querySelector('main'), mainTop = mainEl ? mainEl.scrollTop : 0;
+  grid.innerHTML = '';
+  items.forEach(d => {
+    if (!d.online) { const c = vacMk('div'); c.className = 'miner-panel'; c.appendChild(vacMk('div', 'font-size:12px;color:var(--danger)', d.error || 'Home Assistant unreachable')); grid.appendChild(c); return; }
+    (d.timed_plugs || []).forEach(p => grid.appendChild(plugCard(d.id, p, open)));
+    (d.motion_lights || []).forEach(l => grid.appendChild(lightCard(d.id, l, d.ws_connected, open)));
+  });
+  grid.querySelectorAll('[data-sv]').forEach(n => { if (sv[n.dataset.sv]) n.scrollTop = sv[n.dataset.sv]; });
+  if (mainEl) mainEl.scrollTop = mainTop;
 }
 
 // ── Cameras (Reolink hub via Home Assistant) ─────────────────────────────────
@@ -3995,6 +4146,6 @@ function renderHouseCosts() {
   if (window.ResizeObserver) new ResizeObserver(() => drawHouseChart(-1)).observe(c);
 })();
 </script>
-<script src="/static/ui-compact.js?v=11"></script>
+<script src="/static/ui-compact.js?v=12"></script>
 </body>
 </html>

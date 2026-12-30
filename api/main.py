@@ -31,6 +31,7 @@ from devices.roborock_ha import RoborockHA
 from devices.lg_thinq_ha import LgThinqHA
 from devices.reolink_ha import ReolinkHA
 from devices.melcloud_ha import MelcloudHA
+from devices.tuya_ha import TuyaHA
 from api.automator import Automator, RULE_CLASSES
 from api.tesla_rules import TeslaSmartChargeRule
 from api.alarm_rules import AlarmPanicRule
@@ -83,6 +84,7 @@ DEVICE_CLASSES = {
     "lg_thinq_ha":          LgThinqHA,
     "reolink_ha":           ReolinkHA,
     "melcloud_ha":          MelcloudHA,
+    "tuya_ha":              TuyaHA,
 }
 
 def build_device(device_cfg: dict):

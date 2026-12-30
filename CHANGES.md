@@ -35,7 +35,9 @@ Files (same paths as in your project):
     "step": 0.5,
     "min_change_minutes": 30,
     "manual_hold_minutes": 120,
-    "room_sensor": "living_room_sensor"     <- NEW: living room feedback (optional, see api/heatpump_rules.py)
+    "room_sensor": "living_room_sensor"     <- living room feedback (optional, see api/heatpump_rules.py)
+    (battery sensors that report seldom: "sensor_max_age_minutes": 720 and "trim_deadband": 0.5 are the defaults now;
+     the rule also learns the sensor's longest quiet gap and moves the trim at most one step per fresh reading)
   }
 
 The comfort temperature and the on/off switch are changed on the dashboard and stored in heatpump_state.json
@@ -82,3 +84,39 @@ config.json (new top-level section):
 
 Quiet mode was removed (button, logic, config key quiet_max_hours). If it happened to be ON when you update, the first
 start puts its switches / the hub alarm volume back to their original values, once.
+
+## Tuya devices (closet light on motion, Torkskåp on a timer)
+
+New device type "tuya_ha" (devices/tuya_ha.py). Add to "devices" in config.json (use the device names exactly as
+Home Assistant shows them):
+
+  "tuya": {
+    "type": "tuya_ha",
+    "host": "http://192.168.1.175:8123",
+    "token": "<same long-lived token as your other HA devices>",
+    "name": "Tuya",
+    "poll_interval": 30,
+    "motion_lights": [
+      { "id": "closet", "name": "Walk-in closet",
+        "motion_device": "Motion Sensor Walk In Closet", "light_device": "Light Walk In Closet",
+        "extra_light_devices": ["Light Left", "Light Right"],        <- these two follow the closet motion
+        "hold_minutes": 5 },
+      { "id": "entry", "name": "Entry",
+        "motion_device": "Motion Sensor Entry", "light_device": "Light Entry", "hold_minutes": 5 },
+      { "id": "stairs", "name": "Stairs",
+        "motion_device": "Motion Sensor Stairs", "light_device": "Light Stairs", "hold_minutes": 5 }
+    ],
+    "timed_plugs": [
+      { "id": "torkskap", "name": "Torkskåp", "device": "Torkskåp",
+        "default_minutes": 180, "max_minutes": 480, "presets_minutes": [60, 120, 180, 240, 360] }
+    ]
+  }
+
+- One motion light can switch several lights together (extra_light_devices); each light is handled on its own,
+  so one that was already on by hand is left alone.
+- The light switches on the moment HomeControl is told about the motion (Home Assistant pushes it over a WebSocket,
+  no polling) and off "hold_minutes" after the LAST motion. A light that was already on (by hand) is left alone.
+- Torkskåp always runs on a timer: start it with a duration on the dashboard; if it is switched on in any other way
+  (Tuya app, button) a default timer is added. At the end it is switched off, retrying until it really is off.
+- Timers and countdowns are stored in tuya_state.json (project root, add it to .gitignore) and survive a restart.
+- No extra Python packages are needed (the WebSocket client is built in).
