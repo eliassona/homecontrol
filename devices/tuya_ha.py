@@ -12,6 +12,8 @@ MOTION LIGHT  ("motion_lights")
   - max_on_minutes (default 60): safety net if the motion sensor gets stuck on.
   - One motion light can switch SEVERAL lights together ("extra_light_devices": other lights that follow the same motion
     and the same countdown). Each light is handled on its own: one that was already on by hand is left alone.
+  - Multiple motion sensors can also be linked ("extra_motion_devices" / "extra_motion_entities"): if ANY sensor detects
+    motion, all linked lights turn on and stay on until ALL sensors report no motion for hold_minutes.
   - The dashboard has an Auto switch per motion light.
 
 TIMED PLUG  ("timed_plugs")   e.g. a drying cabinet
@@ -114,7 +116,8 @@ class TuyaHA(BaseDevice):
             self._lights[lid] = {
                 "id": lid, "cfg": c, "name": c.get("name", lid),
                 "hold_s": float(c.get("hold_minutes", 5)) * 60, "max_on_s": float(c.get("max_on_minutes", 60)) * 60,
-                "motion_entity": c.get("motion_entity"), "light_entity": c.get("light_entity"), "lights": [],
+                "motion_entity": c.get("motion_entity"), "motions": [], "motion_states": {},
+                "light_entity": c.get("light_entity"), "lights": [],
                 "battery_entity": None, "power_entity": None, "entities": [],
                 "auto": bool(s.get("auto", True)), "owned": set(s["owned"]) if isinstance(s.get("owned"), list) else ({"*"} if s.get("owned") else set()),
                 "off_at": s.get("off_at"),
@@ -240,6 +243,19 @@ class TuyaHA(BaseDevice):
             m["light_entity"] = c.get("light_entity") or self._pick_switch(light_ents)
             m["battery_entity"] = self._sensor(m["entities"], states, "battery")
             m["power_entity"] = self._sensor(light_ents, states, "power", ("W", "kW"))
+
+            extra_motion_ents = []
+            extra_motions = list(c.get("extra_motion_entities") or [])
+            for name in c.get("extra_motion_devices") or []:
+                ents = [e for e in self._device_entities(name) if e in states]
+                extra_motion_ents += ents
+                pick = self._pick_motion(ents, states)
+                if pick:
+                    extra_motions.append(pick)
+                else:
+                    log.warning("motion light '%s': no motion sensor found in device '%s'", m["name"], name)
+            m["motions"] = [e for e in dict.fromkeys([m["motion_entity"]] + extra_motions) if e]
+
             extra_ents = []
             extras = list(c.get("extra_light_entities") or [])
             for name in c.get("extra_light_devices") or []:
@@ -251,12 +267,25 @@ class TuyaHA(BaseDevice):
                 else:
                     log.warning("motion light '%s': no light found in device '%s'", m["name"], name)
             m["lights"] = [e for e in dict.fromkeys([m["light_entity"]] + extras) if e]
-            m["entities"] = sorted(set(m["entities"]) | set(light_ents) | set(extra_ents) | set(extras))
+            m["entities"] = sorted(set(m["entities"]) | set(light_ents) | set(extra_motion_ents) | set(extra_motions) | set(extra_ents) | set(extras))
             if "*" in m["owned"]:                                  # state file from the single-light version
                 m["owned"].discard("*")
                 if m["light_entity"]:
                     m["owned"].add(m["light_entity"])
-            log.info("motion light '%s': motion=%s lights=%s", m["name"], m["motion_entity"], m["lights"])
+            log.info("motion light '%s': motions=%s lights=%s", m["name"], m["motions"], m["lights"])
+
+        # Cross-link only Entry and Stairs so they turn on together without affecting Closet / Light Left & Right
+        pair = [m for lid, m in self._lights.items()
+                if any(k in f"{lid} {m['name']}".lower() for k in ("entry", "stairs"))
+                and "closet" not in f"{lid} {m['name']}".lower()]
+        if len(pair) > 1:
+            pair_motions = list(dict.fromkeys(e for m in pair for e in m["motions"]))
+            pair_lights = list(dict.fromkeys(e for m in pair for e in m["lights"]))
+            for m in pair:
+                m["motions"] = list(dict.fromkeys(m["motions"] + pair_motions))
+                m["lights"] = list(dict.fromkeys(m["lights"] + pair_lights))
+                m["entities"] = sorted(set(m["entities"]) | set(m["motions"]) | set(m["lights"]))
+
         for pid, p in self._plugs.items():
             c = p["cfg"]
             ents = [e for e in self._device_entities(c.get("device")) if e in states] if c.get("device") else []
@@ -265,7 +294,7 @@ class TuyaHA(BaseDevice):
             log.info("timed plug '%s': switch=%s", p["name"], p["entity"])
         w = set()
         for m in self._lights.values():
-            w |= {m["motion_entity"], m["battery_entity"], m["power_entity"]} | set(m["lights"])
+            w |= set(m["motions"]) | {m["battery_entity"], m["power_entity"]} | set(m["lights"])
         for p in self._plugs.values():
             w |= set(p["entities"]) | {p["entity"]}
         self._watched = {e for e in w if e}
@@ -321,10 +350,10 @@ class TuyaHA(BaseDevice):
         self._states[eid] = {"state": new.get("state"), "attributes": new.get("attributes") or {}}
         st = new.get("state")
         for lid, m in self._lights.items():
-            if eid == m["motion_entity"]:
+            if eid in m["motions"]:
                 v = _motion_value(st)
                 if v is not None:
-                    await self._motion_event(lid, v)
+                    await self._motion_sensor_event(lid, eid, v)
             elif eid in m["lights"] and st in ("on", "off"):
                 await self._light_event(lid, eid, st == "on")
         for pid, p in self._plugs.items():
@@ -333,6 +362,13 @@ class TuyaHA(BaseDevice):
         self._publish()
 
     # ── motion lights ────────────────────────────────────────────────────────
+
+    async def _motion_sensor_event(self, lid: str, eid: str, sensor_motion: bool):
+        m = self._lights[lid]
+        m["motion_states"][eid] = sensor_motion
+        combined = any(m["motion_states"].get(e, False) for e in m["motions"])
+        if combined != m["motion"] or sensor_motion:
+            await self._motion_event(lid, combined)
 
     async def _motion_event(self, lid: str, motion: bool):
         m = self._lights[lid]
@@ -483,9 +519,13 @@ class TuyaHA(BaseDevice):
     async def _reconcile(self):
         now = time.time()
         for lid, m in self._lights.items():
-            v = _motion_value(self._state(m["motion_entity"]))
-            if v is not None and v != m["motion"]:              # a change we did not hear about
-                await self._motion_event(lid, v)
+            for e in m["motions"]:
+                v = _motion_value(self._state(e))
+                if v is not None:
+                    m["motion_states"][e] = v
+            combined = any(m["motion_states"].get(e, False) for e in m["motions"]) if m["motion_states"] else None
+            if combined is not None and combined != m["motion"]: # a change we did not hear about
+                await self._motion_event(lid, combined)
             for e in [e for e in m["owned"] if self._state(e) == "off"]:
                 m["owned"].discard(e)
             if not m["owned"] and m["off_at"] is not None:
@@ -540,7 +580,7 @@ class TuyaHA(BaseDevice):
                 "lights": [{"entity_id": e, "name": ((self._states.get(e) or {}).get("attributes") or {}).get("friendly_name") or e,
                             "on": {"on": True, "off": False}.get(self._state(e))} for e in m["lights"]],
                 "owned": bool(m["owned"]), "off_at": _iso(m["off_at"]), "battery_pct": bat,
-                "available": self._state(m["light_entity"]) != "unavailable",
+                "available": any(self._state(e) != "unavailable" for e in m["lights"]),
                 "motion_entity": m["motion_entity"], "light_entity": m["light_entity"],
                 "power_w": self._measure(m["entities"], "power", ("W", "kW"), {"kW": 1000.0}),
                 "discovered": self._entry(m["entities"])})
