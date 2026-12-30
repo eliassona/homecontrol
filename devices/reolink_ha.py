@@ -41,10 +41,10 @@ While the alarm is active ("panic" was sent and not yet cleared) EVERY change fr
 The alarm state is stored in panic_state.json (project root) and survives a restart.
 
   arm_siren_on_event(delay_s)  (Python methods, used by the mail reactions: NOT reachable over HTTP)
-  set_siren_on_event(on)       switch the cameras' "siren on event" setting. When Verisure reports "Pålarmat" the
-               setting is enabled after a delay (arm_delay_seconds in the mail section, default 180 s) so you can
-               leave the house without setting it off; "Avlarmat" disables it at once and cancels a pending arming.
-               A pending arming is stored in panic_state.json and survives a restart.
+  set_siren_on_event(on)       switch the cameras' "siren on event" & "hub ringtone on event" settings. When Verisure
+               reports "Pålarmat" the setting is enabled after a delay (arm_delay_seconds in the mail section,
+               default 180 s) so you can leave the house without setting it off; "Avlarmat" disables it at once and
+               cancels a pending arming. A pending arming is stored in panic_state.json and survives a restart.
 
 Optional config for it:
   "panic_pin": "1234"          PIN needed to stop the alarm. Without it nothing is locked (a warning is logged).
@@ -143,7 +143,7 @@ class ReolinkHA(BaseDevice):
         self._legacy_quiet: dict = {}              # values of a quiet mode that was active when it was removed
         self._siren_arm_at: Optional[float] = None  # a delayed arming of siren-on-event is pending until then
         self._arm_task: Optional[asyncio.Task] = None
-        self._siren_switches: list = []            # siren-on-event switches of the cameras
+        self._siren_switches: list = []            # siren-on-event & hub-ringtone-on-event switches of the cameras
         self._pin_fails: list = []
         self._lock_until = 0.0
         self._state_path = Path(__file__).parent.parent / "panic_state.json"
@@ -303,8 +303,8 @@ class ReolinkHA(BaseDevice):
             elif dom in ("switch", "light"):
                 if dom == "light" and not _tok(rest, "led") and "status" not in rest:
                     out["panic_lights"].append(eid)      # floodlight / spotlight, not the status LED
-                if dom == "switch" and ok and ("siren" in rest or "buzzer" in rest):
-                    out["siren_switches"].append({"entity_id": eid, "on": state == "on"})   # "siren on event"
+                if dom == "switch" and ok and ("siren" in rest or "buzzer" in rest or "hub_ringtone" in rest):
+                    out["siren_switches"].append({"entity_id": eid, "on": state == "on"})   # "siren on event" & "hub ringtone on event"
                 featured = dom == "light" or (_tok(rest, "record") and "audio" not in rest) \
                     or "privacy" in rest or "push_notifications" in rest
                 out["toggles"].append({"entity_id": eid, "label": label, "domain": dom,
