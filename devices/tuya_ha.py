@@ -440,7 +440,7 @@ class TuyaHA(BaseDevice):
                 if m["motion"]:                                 # motion again (event may have been missed): wait on
                     m["off_at"] = None
                     return
-                remaining = [e for e in m["owned"] if self._state(e) == "on"]
+                remaining = list(m["owned"])
                 for attempt in range(5):
                     if not remaining:
                         break
