@@ -407,3 +407,8 @@ async def simple_dashboard():
 @app.get("/sasha")
 async def sasha_dashboard():
     return FileResponse("static/sasha.html")
+
+@app.get("/torkskap.html")
+@app.get("/torkskap")
+async def torkskap_page():
+    return FileResponse("static/torkskap.html")

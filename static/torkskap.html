@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Torkskåp</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Syne:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg:       #0d0f14;
+    --surface:  #13161e;
+    --panel:    #191d28;
+    --border:   rgba(255,255,255,0.07);
+    --border2:  rgba(255,255,255,0.13);
+    --text:     #e8eaf0;
+    --muted:    #6b7080;
+    --accent:   #f0a500;
+    --accent2:  #2fd6a0;
+    --accent3:  #5b8fff;
+    --danger:   #ff5b5b;
+    --mono:     'DM Mono', monospace;
+    --sans:     'Syne', sans-serif;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); }
+
+  /* ── Layout ── */
+  .app { display: grid; grid-template-rows: 56px 1fr; height: 100vh; }
+  header {
+    display: flex; align-items: center; padding: 0 28px;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    gap: 16px;
+  }
+  header h1 { font-size: 17px; font-weight: 700; letter-spacing: 0.04em; }
+  header h1 span { color: var(--accent); }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-left: auto; transition: background .4s; }
+  .status-dot.online { background: var(--accent2); box-shadow: 0 0 6px var(--accent2); }
+  .status-dot.error  { background: var(--danger);  box-shadow: 0 0 6px var(--danger); }
+  #last-updated { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  main { overflow-y: auto; padding: 28px; display: flex; flex-direction: column; gap: 28px; }
+
+  /* ── Section ── */
+  .section-label {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 12px;
+  }
+
+  /* ── Cards grid ── */
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    position: relative;
+    overflow: hidden;
+    transition: border-color .2s;
+  }
+  .card::before {
+    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: var(--card-accent, var(--border2));
+    border-radius: 12px 12px 0 0;
+  }
+  .card:hover { border-color: var(--border2); }
+  .card.offline { opacity: .55; }
+
+  .card-label {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 10px;
+  }
+  .card-value {
+    font-family: var(--mono); font-size: 28px; font-weight: 500;
+    line-height: 1; color: var(--text);
+  }
+  .card-unit { font-size: 13px; color: var(--muted); margin-left: 3px; }
+  .card-sub  { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 8px; }
+
+  /* ── Miner panel ── */
+  .miner-panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px 24px;
+  }
+  .miner-header { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .miner-header h2 { font-size: 14px; font-weight: 600; }
+  .badge {
+    font-family: var(--mono); font-size: 10px; padding: 2px 8px;
+    border-radius: 20px; font-weight: 500;
+  }
+  .badge.online { background: rgba(47,214,160,0.15); color: var(--accent2); }
+  .badge.offline { background: rgba(255,91,91,0.15); color: var(--danger); }
+
+  .hashrate-row {
+    display: flex; align-items: baseline; gap: 8px; margin-bottom: 16px;
+  }
+  .hashrate-big { font-family: var(--mono); font-size: 42px; font-weight: 500; color: var(--accent); }
+  .hashrate-unit { font-size: 16px; color: var(--muted); }
+  .hashrate-label { font-size: 11px; color: var(--muted); }
+
+  .miner-stats {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px;
+  }
+  .stat { }
+  .stat-label { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .stat-val   { font-family: var(--mono); font-size: 16px; font-weight: 500; margin-top: 2px; }
+
+  /* ── Hashrate sparkline ── */
+  canvas#sparkline { display: block; width: 100%; height: 56px; margin-top: 18px; }
+
+  /* ── Pool info ── */
+  .pool-bar {
+    display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .pool-bar span { color: var(--text); }
+
+  /* ── Placeholder cards (future devices) ── */
+  .placeholder-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 14px;
+  }
+  .placeholder {
+    border: 1px dashed var(--border2); border-radius: 12px;
+    padding: 18px 20px; opacity: .45;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .placeholder-icon { font-size: 20px; }
+  .placeholder-name { font-size: 12px; font-weight: 600; }
+  .placeholder-desc { font-size: 11px; color: var(--muted); }
+
+  /* ── Refresh indicator ── */
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin { display: inline-block; animation: spin .6s linear infinite; }
+
+  /* ── Toggle switch ── */
+  .toggle-wrap { display:flex; align-items:center; gap:8px; }
+  .toggle-label { font-size:11px; color:var(--muted); font-family:var(--mono); }
+  .toggle { position:relative; width:36px; height:20px; cursor:pointer; }
+  .toggle input { opacity:0; width:0; height:0; position:absolute; }
+  .toggle-slider {
+    position:absolute; inset:0; border-radius:20px;
+    background:rgba(255,255,255,0.1); border:1px solid var(--border2);
+    transition:background .2s;
+  }
+  .toggle-slider::before {
+    content:''; position:absolute; width:14px; height:14px; border-radius:50%;
+    background:var(--muted); top:2px; left:2px; transition:.2s;
+  }
+  .toggle input:checked + .toggle-slider { background:rgba(47,214,160,0.3); border-color:var(--accent2); }
+  .toggle input:checked + .toggle-slider::before { background:var(--accent2); transform:translateX(16px); }
+
+  /* ── Automation rule card ── */
+  .rule-card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 20px;
+    display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px;
+  }
+  .rule-name   { font-size: 13px; font-weight: 600; }
+  .rule-reason { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 4px; }
+  .rule-values { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .rule-state  {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 4px 12px; border-radius: 20px; white-space: nowrap;
+  }
+  .rule-state.run    { background: rgba(47,214,160,0.15); color: var(--accent2); }
+  .rule-state.pause  { background: rgba(255,91,91,0.15);  color: var(--danger); }
+  .rule-state.hold   { background: rgba(255,255,255,0.06); color: var(--muted); }
+  /* ── Distress button ── */
+  .panic-btn {
+    font-family: var(--sans); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; color: #fff;
+    background: #d92b2b; border: 1px solid #ff6b6b; border-radius: 20px; padding: 6px 16px; cursor: pointer;
+    white-space: nowrap;
+  }
+  .panic-btn:hover { background: #ef3636; }
+  .panic-btn:disabled { opacity: .6; cursor: wait; }
+  .panic-btn[hidden] { display: none; }
+  .panic-btn.active { background: #ff1f1f; animation: panicpulse 1s infinite; }
+  @keyframes panicpulse { 0% { box-shadow: 0 0 0 0 rgba(255,60,60,.75); } 100% { box-shadow: 0 0 0 12px rgba(255,60,60,0); } }
+
+  /* ── Torkskåp page ── */
+  html, body { height: auto; min-height: 100%; }
+  body { padding: max(20px, env(safe-area-inset-top)) 16px 32px; }
+  main { max-width: 520px; margin: 0 auto; padding: 0; overflow: visible; gap: 14px; }
+  .top { display: flex; align-items: center; gap: 12px; }
+  .top h1 { font-size: 20px; }
+  .top a { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
+  .top .status-dot { margin-left: 0; }
+  .miner-panel button { min-height: 40px; }
+  .note { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <div class="top"><h1>Torkskåp</h1><div id="dot" class="status-dot"></div><a href="/">Full dashboard</a></div>
+  <div id="plugs" style="display:grid;gap:14px"></div>
+</main>
+<script>
+const API = '';   // same origin; set e.g. 'http://raspberrypi.local:8000' if the backend runs elsewhere
+let POLL_MS = 10000;
+const el = id => document.getElementById(id);
+let _sig = '';
+
+function vacMk(tag, css, text) {
+  const n = document.createElement(tag);
+  if (css) n.style.cssText = css;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function vacStat(label, value, color) {
+  const box = vacMk('div');
+  box.className = 'stat';
+  const l = vacMk('div', null, label); l.className = 'stat-label';
+  const v = vacMk('div', color ? `color:${color};font-size:14px` : 'font-size:14px', value); v.className = 'stat-val';
+  box.appendChild(l); box.appendChild(v);
+  return box;
+}
+
+// POST a command to a device; returns the parsed JSON, or {error, status}
+async function camCommand(devId, command, params) {
+  try {
+    const res = await fetch(`${API}/api/devices/${devId}/command`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({command, params})});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return {error: data.detail || ('HTTP ' + res.status), status: res.status};
+    return data;
+  } catch (e) { return {error: String(e.message || e), status: 0}; }
+}
+
+async function tuyaCmd(devId, command, params) {
+  const r = await camCommand(devId, command, params);
+  if (r.error) alert('Torkskåp: ' + r.error);
+  _sig = '';
+  await poll();
+}
+
+function durLabel(min) { return min % 60 === 0 ? (min / 60) + ' h' : min + ' min'; }
+function leftLabel(sec) {
+  const m = Math.max(0, Math.ceil(sec / 60));
+  return m >= 60 ? [Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'), 'h left'] : [String(m), 'min left'];
+}
+const hhmm = iso => new Date(iso).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+
+function tuyaBtn(text, onclick, danger, active) {
+  const b = vacMk('button', 'font-family:var(--mono);font-size:12px;padding:6px 14px;border-radius:20px;cursor:pointer;' +
+    (danger ? 'border:1px solid #ff6b6b;background:rgba(255,91,91,0.15);color:#ff6b6b'
+            : active ? 'border:1px solid var(--accent2);background:rgba(47,214,160,0.18);color:var(--accent2)'
+                     : 'border:1px solid var(--border2);background:transparent;color:var(--text)'), text);
+  b.type = 'button'; b.addEventListener('click', onclick);
+  return b;
+}
+
+function tuyaDetails(list, id, open) {
+  const det = vacMk('details', 'margin-top:12px'); det.dataset.vid = id; if (open.has(id)) det.open = true;
+  det.appendChild(vacMk('summary', 'cursor:pointer;font-size:11px;color:var(--muted);font-family:var(--mono)', `All values from Home Assistant (${list.length})`));
+  const box = vacMk('div', 'max-height:200px;overflow:auto;margin-top:8px'); box.dataset.sv = id;
+  list.forEach(x => {
+    const r = vacMk('div', 'display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);font-size:11px;padding:3px 0;border-bottom:1px solid var(--border)');
+    r.title = x.entity_id;
+    r.appendChild(vacMk('span', 'color:var(--muted)', x.name));
+    r.appendChild(vacMk('span', 'text-align:right', `${x.state}${x.unit ? ' ' + x.unit : ''}`));
+    box.appendChild(r);
+  });
+  det.appendChild(box);
+  return det;
+}
+
+function plugCard(devId, p, open) {
+  const card = vacMk('div'); card.className = 'miner-panel';
+  const head = vacMk('div'); head.className = 'miner-header';
+  head.appendChild(vacMk('h2', null, p.name));
+  const [label, col, bg] = !p.available ? ['OFFLINE', 'var(--danger)', 'rgba(255,91,91,0.15)']
+    : p.on ? ['ON \u00b7 TIMER', 'var(--accent)', 'rgba(240,165,0,0.15)'] : ['OFF', 'var(--muted)', 'rgba(255,255,255,0.06)'];
+  const badge = vacMk('span', `background:${bg};color:${col}`, label); badge.className = 'badge'; head.appendChild(badge);
+  card.appendChild(head);
+
+  const row = vacMk('div'); row.className = 'hashrate-row';
+  const running = p.on && p.off_at;
+  const left = running ? leftLabel((new Date(p.off_at) - Date.now()) / 1000) : null;
+  const big = vacMk('span', null, left ? left[0] : p.on ? '\u2014' : 'Off'); big.className = 'hashrate-big';
+  big.style.color = running ? 'var(--accent)' : 'var(--muted)'; row.appendChild(big);
+  if (left) { const u = vacMk('span', null, left[1]); u.className = 'hashrate-unit'; row.appendChild(u); }
+  const sub = running ? 'switches off at ' + hhmm(p.off_at) + (p.adopted ? ' \u00b7 default timer (it was switched on elsewhere)' : '') : '';
+  const lbl = vacMk('span', 'margin-left:10px', sub); lbl.className = 'hashrate-label'; row.appendChild(lbl);
+  card.appendChild(row);
+
+  const grid = vacMk('div'); grid.className = 'miner-stats';
+  const add = (l, v, c) => { if (v != null && v !== '') grid.appendChild(vacStat(l, v, c)); };
+  if (p.power_w != null) add('Power', (p.power_w >= 1000 ? (p.power_w / 1000).toFixed(2) + ' kW' : Math.round(p.power_w) + ' W'), p.power_w > 5 ? 'var(--accent)' : null);
+  if (p.current_a != null) add('Current', p.current_a.toFixed(2) + ' A');
+  if (p.voltage_v != null) add('Voltage', Math.round(p.voltage_v) + ' V');
+  if (p.energy_kwh != null) add('Energy', p.energy_kwh.toFixed(2) + ' kWh');
+  card.appendChild(grid);
+
+  const btns = vacMk('div', 'display:flex;flex-wrap:wrap;gap:8px;margin-top:14px');
+  (p.presets || []).forEach(m => btns.appendChild(tuyaBtn(durLabel(m), () => tuyaCmd(devId, 'timer_start', {plug: p.id, minutes: m}),
+    false, running && !p.adopted && p.minutes === m)));
+  if (running) btns.appendChild(tuyaBtn('+30 min', () => tuyaCmd(devId, 'timer_extend', {plug: p.id, minutes: 30})));
+  if (p.on) btns.appendChild(tuyaBtn('Turn off', () => tuyaCmd(devId, 'timer_off', {plug: p.id}), true));
+  card.appendChild(btns);
+  card.appendChild(vacMk('div', 'font-size:10px;color:var(--muted);margin-top:10px',
+    `Always on a timer: pick a duration to switch it on. If it is switched on in any other way (Tuya app, button on the plug) a ${durLabel(p.default_minutes)} timer is added at once. Longest timer: ${durLabel(p.max_minutes)}.`));
+  if ((p.discovered || []).length) card.appendChild(tuyaDetails(p.discovered, devId + ':' + p.id, open));
+  return card;
+}
+
+function note(text, color) {
+  const c = vacMk('div'); c.className = 'miner-panel';
+  const n = vacMk('div', color ? 'color:' + color : null, text); n.className = 'note';
+  c.appendChild(n);
+  return c;
+}
+
+function render(devices) {
+  const grid = el('plugs');
+  const items = Object.entries(devices).filter(([, d]) => d && d.device_type === 'tuya').map(([id, d]) => ({id, ...d}));
+  const sig = JSON.stringify([items.map(({timestamp, motion_lights, ...r}) => r), Math.floor(Date.now() / 60000)]);
+  if (sig === _sig && grid.children.length) return;
+  _sig = sig;
+  const open = new Set([...grid.querySelectorAll('details[open]')].map(x => x.dataset.vid));
+  grid.innerHTML = '';
+  items.forEach(d => {
+    if (!d.online) { grid.appendChild(note(d.error || 'Home Assistant unreachable', 'var(--danger)')); return; }
+    (d.timed_plugs || []).forEach(p => grid.appendChild(plugCard(d.id, p, open)));
+  });
+  if (!grid.children.length) grid.appendChild(note('No Torkskåp found. Check that the Tuya device in config.json has a timed plug.'));
+}
+
+async function poll() {
+  try {
+    const res = await fetch(`${API}/api/status`, {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    render((await res.json()).devices || {});
+    el('dot').className = 'status-dot online';
+  } catch (e) {
+    el('dot').className = 'status-dot error';
+    _sig = '';
+    el('plugs').replaceChildren(note('Cannot reach HomeControl (' + e.message + '). Retrying.', 'var(--danger)'));
+  }
+}
+
+(async () => {
+  try {
+    const cfg = await (await fetch(`${API}/api/config`)).json();
+    const secs = cfg?.dashboard?.poll_interval_seconds;
+    if (secs) POLL_MS = secs * 1000;
+  } catch (e) { /* keep the default */ }
+  await poll();
+  setInterval(poll, POLL_MS);
+})();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+</script>
+</body>
+</html>
